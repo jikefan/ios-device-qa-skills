@@ -1,0 +1,16 @@
+{
+  "name": "jikefan-ios-device-qa-skills",
+  "description": "High-speed real iOS device automation, video recording & batch QA skills by jikefan",
+  "owner": {
+    "name": "jikefan",
+    "url": "https://github.com/jikefan"
+  },
+  "plugins": [
+    {
+      "name": "ios-device-qa",
+      "version": "0.1.0",
+      "description": "High-speed real iOS device automation, persistent command-driven XCUITest remote, low-overhead thumbnail probing, 60fps USB / xcresult video recording, and keyframe-audited batch QA for AI coding agents. 面向 AI Agent 的极速 iOS 真机批量验收与录屏核验技能。",
+      "source": "./"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "name": "jikefan-ios-device-qa-skills",
+  "interface": {
+    "displayName": "jikefan iOS Device QA Skills"
+  },
+  "plugins": [
+    {
+      "name": "ios-device-qa",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Development"
+    }
+  ]
+}
