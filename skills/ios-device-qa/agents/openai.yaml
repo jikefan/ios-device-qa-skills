@@ -1,4 +1,4 @@
 interface:
   display_name: "iOS Device QA"
-  short_description: "常驻XCUITest遥控+秒级缩略图探路+60fps录屏抽帧批量验收iOS真机"
-  default_prompt: "使用 $ios-device-qa 搭建常驻 XCUITest 遥控器，先用秒级缩略图定位坐标，再录屏抽帧完成本批问题的 iOS 真机验收。"
+  short_description: "常驻遥控+标尺探路+智能抽帧+性能分析+混沌反代+剧本回归"
+  default_prompt: "使用 $ios-device-qa 启动常驻真机遥控器，先用标尺缩略图探路，再用智能关键帧、性能分析与 YAML 剧本完成真机录屏验收。"

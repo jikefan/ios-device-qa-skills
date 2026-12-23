@@ -24,7 +24,7 @@ PRIVATE_PATTERNS = (
     re.compile(r"\b[0-9A-Fa-f]{40}\b"),
     re.compile(r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b"),
 )
-TEXT_SUFFIXES = {".md", ".json", ".yaml", ".yml", ".py", ".sh", ".swift", ".txt"}
+TEXT_SUFFIXES = {".md", ".json", ".yaml", ".yml", ".py", ".sh", ".swift", ".mjs", ".plist", ".txt"}
 
 
 def inside(path: Path, parent: Path) -> bool:

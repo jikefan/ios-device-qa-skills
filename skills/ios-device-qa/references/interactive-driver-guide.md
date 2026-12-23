@@ -1,81 +1,98 @@
-# Interactive Device Driver Setup Guide
+# Interactive Device Driver Setup Guide (iOS & Android)
 
-This guide explains how to wire up [InteractiveDeviceDriverTests.swift](../scripts/InteractiveDeviceDriverTests.swift) once and reuse it across every batch QA session.
+This guide explains how to bootstrap [InteractiveDeviceDriverTests.swift](../scripts/InteractiveDeviceDriverTests.swift) once and reuse it across every batch QA session, plus how to switch seamlessly to Android via `adb`.
 
-## 1. Prerequisites
+## 1. Zero-Config iOS Setup (`setup_driver.sh`)
 
-- macOS with Xcode & `xcrun devicectl` paired to your test iPhone.
-- Python 3.10+ with `Pillow` (and optionally `pymobiledevice3` in a dedicated `.venv` for instant DVT thumbnails via [screen.py](../scripts/screen.py)).
-- A tiny throwaway Xcode UI Testing target (e.g., `MyDriver.xcodeproj` with scheme `MyDriverUITests`) whose runner bundle ID you know (e.g., `com.example.MyDriverUITests.xctrunner`).
-
-> Tip: Keep the UI test target separate from your main app target so it compiles in seconds and never triggers app rebuilds when you tweak QA flows.
-
-## 2. One-Time Build & `.xctestrun` Patch
-
-Copy [InteractiveDeviceDriverTests.swift](../scripts/InteractiveDeviceDriverTests.swift) into your `UITests/` directory, then build once:
+Prerequisites on macOS: Xcode (`xcrun devicectl`), a paired unlocked iPhone, and `xcodegen` (`brew install xcodegen`).
 
 ```bash
-xcodebuild build-for-testing \
-  -project MyDriver.xcodeproj \
-  -scheme MyDriverUITests \
-  -destination "id=<UDID>" \
-  -derivedDataPath ./ui-derived \
-  -allowProvisioningUpdates
+bash skills/ios-device-qa/scripts/setup_driver.sh \
+  --target-bundle com.example.app \
+  --work-dir ./qa-driver
+
+source ./qa-driver/.env.device
 ```
 
-Patch the generated `.xctestrun` so screenshots/attachments are preserved and your target bundle ID is passed at runtime:
+What `setup_driver.sh` automates:
+1. Auto-detects your Apple Development Team ID via `security find-identity` (or pass `--team-id`).
+2. Auto-detects a paired iOS device via `xcrun devicectl list devices --json-output` (or pass `--udid` / `--device-id`).
+3. Materializes the minimal `driver-template/` + `InteractiveDeviceDriverTests.swift`.
+4. Runs `xcodegen generate` and one-time `xcodebuild build-for-testing`.
+5. Patches the generated `.xctestrun` (v1 or v2) via [patch_xctestrun.py](../scripts/patch_xctestrun.py) to force `keepAlways` attachments and inject `TARGET_BUNDLE_ID`.
+6. Writes `<work-dir>/.env.device` ready to `source`.
 
-```bash
-python3 skills/ios-device-qa/scripts/patch_xctestrun.py \
-  --input ui-derived/Build/Products/MyDriverUITests_*.xctestrun \
-  --output ui-derived/Build/Products/patched.xctestrun \
-  --env TARGET_BUNDLE_ID=com.example.app \
-  --env DRIVER_REF_WIDTH=390 \
-  --env DRIVER_REF_HEIGHT=844
-```
+Use `--dry-run` to preview the exact plan without running Xcode.
 
-Both XCTestRun v1 (top-level target dictionaries) and v2 (`TestConfigurations[*].TestTargets[*]`) are supported automatically.
-
-## 3. Command Protocol
+## 2. Command Protocol & Sync Ack Receipts
 
 Each push via [act.sh](../scripts/act.sh) writes a file to `Documents/<DRIVER_CMD_FILE>` inside the runner sandbox:
-- Line 1: unique monotonic nanosecond nonce (`python3 -c 'import time; print(time.time_ns())'`)
+- Line 1: unique monotonic nanosecond nonce
 - Lines 2+: one command per line
 
-| Command | Arguments | Behavior |
-| :--- | :--- | :--- |
-| `bundle` | `<bundle_id>` | Switch target `XCUIApplication` at runtime |
-| `activate` | — | Launch or bring target app to foreground |
-| `terminate` | — | Kill target app (for cold-start tests) |
-| `tap` | `<x> <y>` | Tap using reference point coordinates (`DRIVER_REF_WIDTH x DRIVER_REF_HEIGHT`) |
-| `tapn` | `<nx> <ny>` | Tap using normalized coordinates (`0.0–1.0`) |
-| `press` / `pressn` | `<x> <y> <sec>` | Long press in points or normalized coordinates |
-| `drag` / `dragn` | `<x1> <y1> <x2> <y2> <vel>` | Drag gesture with velocity (points/sec) |
-| `wait` | `<sec>` | Sleep up to 120s (supports long camera/background stay tests) |
-| `shot` | `<name>` | Attach `XCUIScreen.main.screenshot()` (`keepAlways`) |
-| `stop` | — | Exit loop cleanly and finalize `.xcresult` |
+After every batch, the driver writes a JSON receipt to `Documents/<DRIVER_ACK_FILE>` containing `nonce`, `status`, `started_ms`, `finished_ms`, `duration_ms`, `bundle`, `foreground`, `screen` (`[w, h]`), and `commands`.
 
-Example:
+| Command | Arguments | Behavior (iOS / Android) |
+| :--- | :--- | :--- |
+| `bundle` | `<bundle_id>` | Switch target app at runtime |
+| `activate` | `[pkg]` | Bring target app to foreground (`monkey` on Android) |
+| `terminate` | `[pkg]` | Kill target app (`am force-stop` on Android) |
+| `tap` / `tapn` | `<x> <y>` | Tap in reference points or normalized `[0..1]` |
+| `press` / `pressn` | `<x> <y> <sec>` | Long press in points or normalized `[0..1]` |
+| `drag` / `dragn` | `<x1> <y1> <x2> <y2> <vel>` | Drag gesture with velocity |
+| `type` | `<text...>` | Type text into focused field (`input text` on Android) |
+| `home` | — | Send app to background (`input keyevent 3` on Android) |
+| `openurl` | `<url>` | Open URL / deep link (`iOS 16.4+` / `am start` on Android) |
+| `info` | — | Report active window dimensions & foreground status (`wm size` on Android) |
+| `wait` | `<sec>` | Sleep up to 120s (supports long camera/background-stay tests) |
+| `shot` | `<name>` | Attach screenshot (`keepAlways`, iOS) |
+| `stop` | — | Exit persistent loop cleanly & finalize `.xcresult` |
+
+Example with sync ack + timeline logging:
 
 ```bash
-./skills/ios-device-qa/scripts/act.sh \
-  --device "<COREDEVICE_ID>" \
-  --runner "com.example.MyDriverUITests.xctrunner" \
-  "tapn 0.50 0.50" "wait 0.4" "drag 195 620 195 260 1200" "wait 0.8" "shot scrolled"
+bash skills/ios-device-qa/scripts/act.sh --wait --timeline ./timelines/demo.jsonl \
+  "tapn 0.50 0.50" "wait 0.4" "type hello world" "home" "wait 1.0" "activate"
 ```
 
-## 4. Choosing Capture Modes
+## 3. Coordinate-Grid Probing (`screen.py --grid`)
 
-| Mode | Tool | Best For | Output |
-| :--- | :--- | :--- | :--- |
-| **Explore / find coordinates** | [screen.py](../scripts/screen.py) | Fast 1–2s UI probing | Full `.png` + compact `-small.jpg` (~40KB) |
-| **USB 60fps video proof** | [record_iphone.swift](../scripts/record_iphone.swift) | Animations, loading states, multi-step E2E acceptance | H.264 `.mp4` (`SIGINT` finalizes cleanly) |
-| **Wireless / no-USB fallback** | [run_record.sh](../scripts/run_record.sh) + `shot` | Quick verification screenshots without USB capture | `.xcresult` + exported attachments |
+```bash
+# iOS (DVT instant thumbnail with 0.1..0.9 ruler grid)
+.venv/bin/python skills/ios-device-qa/scripts/screen.py --out ./probes/step1 --grid
 
-## 5. Troubleshooting
+# Android (adb exec-out screencap)
+python3 skills/ios-device-qa/scripts/screen.py --platform android --out ./probes/step1 --grid
+```
 
-- **`DEVICE_QA_NOT_FOREGROUND`**: The screen locked, a system permission sheet took focus, or another app came to front. Send `activate` and unlock the device.
-- **Dimmed / auto-sleeping screens ignore the first tap**: Prefix taps on idle screens with `"tapn 0.50 0.50" "wait 0.35"`.
-- **WKWebView stalls or `CoreDevice Mercury 1001`**: Avoid adding `app.snapshot()` or `descendants()` back into the driver. Coordinate-only commands keep WKWebView interactions instant and reliable.
-- **`record_iphone` cannot find the device**: Run `./record_iphone --list` after plugging in USB and unlocking/trusting the Mac; pass `--device-id <uniqueID>` or `--name <substr>`.
-- **Large burst screenshots**: When using `screen.py --seconds N`, stitch the folder into a compact grid with `build_montage.py --frames-dir <dir> out.jpg`.
+## 4. Capture Modes
+
+| Mode | Tool | Best For |
+| :--- | :--- | :--- |
+| **Explore / align coords** | [screen.py](../scripts/screen.py) `--grid` | 1–2s UI probing with ~40–60KB JPEG ruler thumbnails |
+| **iOS USB 60fps video** | [record_iphone.swift](../scripts/record_iphone.swift) | Animations, loading states, E2E acceptance MP4 (`SIGINT` safe finalize) |
+| **Android video** | [record_android.sh](../scripts/record_android.sh) | `adb screenrecord` MP4 capture with automatic pull & cleanup |
+| **iOS wireless fallback** | [run_record.sh](../scripts/run_record.sh) + `shot` | Export `.xcresult` screenshot attachments without USB |
+
+## 5. LAN Reverse-Proxy & Chaos Injection (`qa_proxy.mjs`)
+
+For Hybrid / WKWebView apps, serve your newly built frontend bundle over LAN while proxying API/WS traffic to a non-prod staging backend:
+
+```bash
+node skills/ios-device-qa/scripts/qa_proxy.mjs \
+  --upstream https://staging.example.com --dist ./web/dist --port 4173
+```
+
+Loopback-only (`127.0.0.1`) chaos endpoints (never logs `Authorization` / `Cookie` headers):
+- `GET /__qa/status`
+- `POST /__qa/throttle` (`{"delayMs": 800, "pathPrefix": "/api/"}`)
+- `POST /__qa/fault` (`{"status": 502, "pathPrefix": "/api/save", "count": 1}`)
+- `POST /__qa/drop-ws`
+- `POST /__qa/reset`
+
+## 6. Troubleshooting
+
+- **`DEVICE_QA_NOT_FOREGROUND`**: Device locked or system dialog took focus; send `activate` after unlocking.
+- **Dimmed screens ignore the first tap**: Prefix taps on idle screens with `"tapn 0.50 0.50" "wait 0.35"`.
+- **WKWebView stalls / `CoreDevice Mercury 1001`**: Never re-introduce `app.snapshot()` or `descendants()` into the driver loop.
+- **Recording not found**: Run `./record_iphone --list` after plugging in USB and trusting the Mac.

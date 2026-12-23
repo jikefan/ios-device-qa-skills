@@ -1,7 +1,7 @@
 {
   "name": "ios-device-qa",
-  "version": "0.1.0",
-  "description": "High-speed real iOS device automation, persistent command-driven XCUITest remote, low-overhead thumbnail probing, 60fps USB / xcresult video recording, and keyframe-audited batch QA for AI coding agents. 面向 AI Agent 的极速 iOS 真机批量验收与录屏核验技能。",
+  "version": "1.0.0",
+  "description": "High-speed real iOS & Android device automation, persistent XCUITest remote with grid probing & sync ack, smart keyframe video QA, objective performance analysis, LAN chaos proxy, YAML scenario runner, and Markdown report builder. 面向 AI Agent 的双端真机批量验收与录屏核验引擎。",
   "author": {
     "name": "jikefan",
     "url": "https://github.com/jikefan"
@@ -11,10 +11,12 @@
   "license": "MIT",
   "keywords": [
     "ios",
+    "android",
     "xcuitest",
     "device-qa",
     "video-acceptance",
-    "mobile-testing",
+    "performance-metrics",
+    "chaos-proxy",
     "agent-skills"
   ],
   "skills": "./skills/"

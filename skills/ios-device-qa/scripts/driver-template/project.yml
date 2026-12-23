@@ -1,0 +1,45 @@
+name: DeviceQADriver
+options:
+  bundleIdPrefix: ${DRIVER_BUNDLE_PREFIX}
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+targets:
+  DeviceQADriverHost:
+    type: application
+    platform: iOS
+    sources:
+      - HostApp
+    info:
+      path: HostApp/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ${DRIVER_BUNDLE_PREFIX}.Host
+        GENERATE_INFOPLIST_FILE: NO
+  DeviceQADriverUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - UITests
+    info:
+      path: UITests/Info.plist
+    dependencies:
+      - target: DeviceQADriverHost
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ${DRIVER_BUNDLE_PREFIX}.UITests
+        TEST_TARGET_NAME: DeviceQADriverHost
+        GENERATE_INFOPLIST_FILE: NO
+schemes:
+  DeviceQADriverUITests:
+    build:
+      targets:
+        DeviceQADriverHost: all
+        DeviceQADriverUITests: [test]
+    test:
+      targets:
+        - DeviceQADriverUITests

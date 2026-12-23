@@ -1,7 +1,7 @@
 {
   "name": "ios-device-qa",
-  "version": "0.1.0",
-  "description": "High-speed real iOS device automation, persistent command-driven XCUITest remote, low-overhead thumbnail probing, 60fps USB / xcresult video recording, and keyframe-audited batch QA for AI coding agents. 面向 AI Agent 的极速 iOS 真机批量验收与录屏核验技能。",
+  "version": "1.0.0",
+  "description": "High-speed real iOS & Android device automation, persistent XCUITest remote with grid probing & sync ack, smart keyframe video QA, objective performance analysis, LAN chaos proxy, YAML scenario runner, and Markdown report builder. 面向 AI Agent 的双端真机批量验收与录屏核验引擎。",
   "author": {
     "name": "jikefan",
     "url": "https://github.com/jikefan"
@@ -11,23 +11,25 @@
   "license": "MIT",
   "keywords": [
     "ios",
+    "android",
     "xcuitest",
     "device-qa",
     "video-acceptance",
-    "mobile-testing",
+    "performance-metrics",
+    "chaos-proxy",
     "agent-skills"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "iOS Device QA Skills",
-    "shortDescription": "Fast real-iOS remote, 60fps recording & keyframe QA",
-    "longDescription": "Compile a tiny persistent XCUITest remote once, push gestures in ~1 second via devicectl, probe screens with ~40KB DVT thumbnails instead of blind video loops, record 60fps USB MP4 or xcresult videos, and verify every fix through labeled keyframe contact sheets.",
+    "shortDescription": "Fast iOS/Android remote, smart video QA & chaos proxy",
+    "longDescription": "Zero-config persistent XCUITest & Android adb remote with sync acks, coordinate-grid thumbnail probing, 60fps USB/adb recording, smart idle-collapsing keyframe sheets with action watermarks, Click-to-First-Paint/Settle video analytics, generic LAN chaos proxy, declarative YAML scenario runner, and Markdown acceptance reports.",
     "developerName": "jikefan",
     "category": "Development",
     "websiteURL": "https://github.com/jikefan/ios-device-qa-skills",
     "supportURL": "https://github.com/jikefan/ios-device-qa-skills/issues",
     "defaultPrompt": [
-      "使用 $ios-device-qa 用常驻 XCUITest 遥控器、秒级缩略图探路和 60fps 录屏抽帧，批量完成本批问题的 iOS 真机验收。"
+      "使用 $ios-device-qa 用常驻真机遥控器、标尺缩略图探路、智能关键帧与性能分析，完成本批问题的双端真机录屏验收。"
     ]
   }
 }
