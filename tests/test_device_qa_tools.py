@@ -162,7 +162,7 @@ class DeviceQaToolsTests(unittest.TestCase):
         port = _pick_free_port()
         secret = "bridge-secret-token-abc123"
         proc = subprocess.Popen(
-            ["node", str(SCRIPTS / "driver_bridge.mjs"), "--host", "127.0.0.1", "--port", str(port), "--token", secret],
+            ["node", str(SCRIPTS / "driver_bridge.mjs"), "--host", "127.0.0.1", "--port", str(port), "--token", secret, "--no-state-file"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -230,8 +230,25 @@ class DeviceQaToolsTests(unittest.TestCase):
             self.assertIn("tools", info)
             self.assertIn("ios", info)
             self.assertIn("extractor_bin", info["ios"])
+            self.assertIn("driver_stale", info["ios"])
+            self.assertIn("driver_usb_ready", info["ios"])
+            self.assertIn("driver_bridge", info["ios"])
             self.assertFalse(info["ios"]["driver_cached"])
             self.assertTrue((SCRIPTS / "extract_frames.swift").is_file())
+
+            # Mock stale driver lacking DRIVER_USB_PORT -> doctor must report driver_stale=True
+            drv_dir = Path(tmp) / "driver"
+            (drv_dir / "ui-derived/Build/Products").mkdir(parents=True)
+            (drv_dir / ".env.device").write_text("export PLATFORM=ios\n", encoding="utf-8")
+            (drv_dir / "ui-derived/Build/Products/patched.xctestrun").write_text("<plist><dict/></plist>\n", encoding="utf-8")
+            stale_res = subprocess.run(
+                ["bash", str(SCRIPTS / "doctor.sh"), "--cache-dir", tmp, "--no-compile", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            stale_info = json.loads(stale_res.stdout)
+            self.assertTrue(stale_info["ios"]["driver_cached"])
+            self.assertFalse(stale_info["ios"]["driver_usb_ready"])
+            self.assertTrue(stale_info["ios"]["driver_stale"])
 
             setup_res = subprocess.run(
                 ["bash", str(SCRIPTS / "setup_driver.sh"), "--target-bundle", "com.example.app", "--dry-run"],
@@ -251,7 +268,31 @@ class DeviceQaToolsTests(unittest.TestCase):
             plan = json.loads(rai_res.stdout)
             self.assertTrue(plan["dry_run"])
             self.assertEqual(plan["commands"], ["tapn 0.5 0.5"])
+            self.assertTrue(plan["wait_ack"])
+            self.assertTrue(plan["video"].endswith("/demo01.mp4"), plan["video"])
             self.assertNotIn("COREDEVICE-UUID-SHOULD-NOT-LEAK", plan["record_cmd"])
+
+            # Unknown option must fail loudly with exit code 2 (never silently swallowed)
+            bad_res = subprocess.run(
+                ["bash", str(SCRIPTS / "record_and_inspect.sh"), "--unknown-flag", "foo", "--", "tapn 0.5 0.5"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(bad_res.returncode, 2)
+
+            # act.sh auto-discovers live bridge.json from IOS_QA_CACHE_DIR
+            bridge_state = Path(tmp) / "bridge.json"
+            bridge_state.write_text(
+                json.dumps({"url": "http://127.0.0.1:4999", "lanUrl": "http://10.0.0.2:4999", "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+            auto_env = dict(os.environ, IOS_QA_CACHE_DIR=tmp)
+            auto_env.pop("DRIVER_BRIDGE_URL", None)
+            auto_res = subprocess.run(
+                ["bash", str(SCRIPTS / "act.sh"), "--dry-run", "tapn 0.5 0.5"],
+                capture_output=True, text=True, check=True, env=auto_env,
+            )
+            self.assertIn("TRANSPORT: http_bridge", auto_res.stdout)
+            self.assertIn("http://127.0.0.1:4999/cmd?wait=0", auto_res.stdout)
 
     def test_build_montage_smart_mode_collapses_idle_and_stamps_watermark(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -445,18 +486,22 @@ class DeviceQaToolsTests(unittest.TestCase):
                     self.assertEqual(rc1b, 0)
                     self.assertNotIn("max_height=", hits["paths"][1])
 
-                    # 2) Dry-run record_and_inspect selects capture_daemon transport and propagates --hd
+                    # 2) Dry-run record_and_inspect selects capture_daemon transport, propagates --hd & --bridge
                     rai_res = subprocess.run(
                         [
                             "bash", str(SCRIPTS / "record_and_inspect.sh"),
                             "--id", "d01", "--out-dir", tmp,
-                            "--capture-daemon", daemon_url, "--hd", "--dry-run", "--", "tapn 0.5 0.5",
+                            "--capture-daemon", daemon_url, "--bridge", "http://127.0.0.1:4189",
+                            "--hd", "--dry-run", "--", "tapn 0.5 0.5",
                         ],
                         capture_output=True, text=True, check=True,
                     )
                     plan = json.loads(rai_res.stdout)
                     self.assertEqual(plan["record_transport"], "capture_daemon")
                     self.assertEqual(plan["capture_daemon"], daemon_url)
+                    self.assertEqual(plan["bridge"], "http://127.0.0.1:4189")
+                    self.assertTrue(plan["wait_ack"])
+                    self.assertTrue(plan["video"].endswith("/d01.mp4"), plan["video"])
                     self.assertTrue(plan["hd"])
                     self.assertIn("--hd", plan["record_cmd"])
 
@@ -627,6 +672,7 @@ class DeviceQaToolsTests(unittest.TestCase):
                     "--usb-device-port", str(dev_port),
                     "--usbmux-socket", mux_path,
                     "--token", secret,
+                    "--no-state-file",
                 ],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )

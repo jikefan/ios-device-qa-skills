@@ -226,6 +226,29 @@ if [[ -z "$raw_xctestrun" ]]; then
   exit 1
 fi
 
+if [[ -z "$BRIDGE_URL" && -z "$BRIDGE_TOKEN" && -f "$CACHE_ROOT/bridge.json" ]]; then
+  _bridge_pair="$(python3 - "$CACHE_ROOT/bridge.json" <<'PY'
+import json, os, sys
+from pathlib import Path
+try:
+    d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    pid = d.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        os.kill(pid, 0)
+    lan = str(d.get("lanUrl") or "").strip()
+    tok = str(d.get("token") or "").strip()
+    if lan and tok:
+        print(f"{lan}\t{tok}")
+except Exception:
+    pass
+PY
+)"
+  if [[ -n "$_bridge_pair" ]]; then
+    BRIDGE_URL="${_bridge_pair%%$'\t'*}"
+    BRIDGE_TOKEN="${_bridge_pair#*$'\t'}"
+  fi
+fi
+
 patch_args=(
   --input "$raw_xctestrun"
   --output "$patched_xctestrun"

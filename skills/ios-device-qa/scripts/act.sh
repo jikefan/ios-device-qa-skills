@@ -126,6 +126,27 @@ with out_path.open("a", encoding="utf-8") as fh:
 PY
 }
 
+# Auto-discover running driver_bridge.mjs from cache when neither --bridge nor devicectl args are given.
+if [[ "$PLATFORM" == "ios" && -z "$BRIDGE_URL" && -z "$DEVICE" && -z "$RUNNER" ]]; then
+  _cache_root="${IOS_QA_CACHE_DIR:-$HOME/.cache/ios-device-qa}"
+  if [[ -f "$_cache_root/bridge.json" ]]; then
+    BRIDGE_URL="$(python3 - "$_cache_root/bridge.json" <<'PY'
+import json, os, sys
+from pathlib import Path
+try:
+    d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    url = str(d.get("url") or "").strip().rstrip("/")
+    pid = d.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        os.kill(pid, 0)
+    print(url)
+except Exception:
+    pass
+PY
+)"
+  fi
+fi
+
 # --- iOS HTTP bridge fast path (zero devicectl contention) ---
 if [[ "$PLATFORM" == "ios" && -n "$BRIDGE_URL" ]]; then
   if [[ "$BRIDGE_REMOTE" -eq 0 ]]; then

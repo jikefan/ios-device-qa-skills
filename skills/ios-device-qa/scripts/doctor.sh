@@ -58,11 +58,11 @@ if [[ "$BUILD_MISSING" -eq 1 && -n "$TARGET_BUNDLE" && "$OS_NAME" == "Darwin" ]]
   fi
 fi
 
-python3 - "$OS_NAME" "$CACHE_ROOT" "$RECORDER_BIN" "$EXTRACTOR_BIN" "$ENV_FILE" "$TARGET_BUNDLE" <<'PY'
+python3 - "$OS_NAME" "$CACHE_ROOT" "$RECORDER_BIN" "$EXTRACTOR_BIN" "$ENV_FILE" "$TARGET_BUNDLE" "$SCRIPT_DIR" <<'PY'
 import json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
-os_name, cache_root, recorder_bin, extractor_bin, env_file, target_bundle = sys.argv[1:7]
+os_name, cache_root, recorder_bin, extractor_bin, env_file, target_bundle, script_dir = sys.argv[1:8]
 
 def has_cmd(name):
     return shutil.which(name) is not None
@@ -117,26 +117,53 @@ if os_name == "Darwin" and has_cmd("xcrun"):
             pass
 
 driver_ready = Path(env_file).is_file()
+driver_dir = Path(env_file).parent
+patched_xctestrun = driver_dir / "ui-derived/Build/Products/patched.xctestrun"
+stamp_file = driver_dir / "driver.sha256"
+driver_src = Path(script_dir) / "InteractiveDeviceDriverTests.swift"
+driver_usb_ready = False
+driver_stale = False
+if driver_ready:
+    try:
+        xc_text = patched_xctestrun.read_text(encoding="utf-8", errors="ignore") if patched_xctestrun.is_file() else ""
+        driver_usb_ready = "DRIVER_USB_PORT" in xc_text
+    except Exception:
+        driver_usb_ready = False
+    src_newer = False
+    try:
+        if stamp_file.is_file() and driver_src.is_file():
+            src_newer = driver_src.stat().st_mtime > stamp_file.stat().st_mtime
+        elif not stamp_file.is_file():
+            src_newer = True
+    except Exception:
+        src_newer = False
+    driver_stale = (not driver_usb_ready) or src_newer
+
 usbmuxd_available = Path("/var/run/usbmuxd").exists()
 iproxy_available = has_cmd("iproxy")
 pymobiledevice3_available = has_py("pymobiledevice3")
-capture_daemon_info = {"running": False, "url": None, "pid": None}
-daemon_state_path = Path(cache_root) / "capture_daemon.json"
-if daemon_state_path.is_file():
-    try:
-        ds = json.loads(daemon_state_path.read_text(encoding="utf-8"))
-        durl = str(ds.get("url") or "").strip().rstrip("/")
-        dpid = ds.get("pid")
-        alive = False
-        if isinstance(dpid, int) and dpid > 0:
-            try:
-                os.kill(dpid, 0)
-                alive = True
-            except OSError:
-                alive = False
-        capture_daemon_info = {"running": alive, "url": durl or None, "pid": dpid if alive else None}
-    except Exception:
-        pass
+
+def _read_live_daemon_state(state_path: Path):
+    info = {"running": False, "url": None, "pid": None}
+    if state_path.is_file():
+        try:
+            ds = json.loads(state_path.read_text(encoding="utf-8"))
+            durl = str(ds.get("url") or "").strip().rstrip("/")
+            dpid = ds.get("pid")
+            alive = False
+            if isinstance(dpid, int) and dpid > 0:
+                try:
+                    os.kill(dpid, 0)
+                    alive = True
+                except OSError:
+                    alive = False
+            info = {"running": alive, "url": durl or None, "pid": dpid if alive else None}
+        except Exception:
+            pass
+    return info
+
+capture_daemon_info = _read_live_daemon_state(Path(cache_root) / "capture_daemon.json")
+driver_bridge_info = _read_live_daemon_state(Path(cache_root) / "bridge.json")
 
 report = {
     "os": os_name,
@@ -161,8 +188,11 @@ report = {
         "recorder_bin": recorder_bin if Path(recorder_bin).is_file() else None,
         "extractor_bin": extractor_bin if Path(extractor_bin).is_file() else None,
         "capture_daemon": capture_daemon_info,
+        "driver_bridge": driver_bridge_info,
         "env_file": env_file if driver_ready else None,
         "driver_cached": driver_ready,
+        "driver_usb_ready": driver_usb_ready,
+        "driver_stale": driver_stale,
     },
     "target_bundle": target_bundle or None,
 }

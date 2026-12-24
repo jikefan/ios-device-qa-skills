@@ -23,6 +23,7 @@ Options:
   --capture-daemon <url>  Hot-stream capture daemon URL (env: CAPTURE_DAEMON_URL; auto-detected if running)
   --device-id <serial>    Android adb serial (env: DEVICE_ID; NOT used for iOS CoreMediaIO)
   --recorder-bin <path>   Path to record_iphone (auto-checks ~/.cache/ios-device-qa/bin/record_iphone)
+  --bridge <url>          driver_bridge.mjs URL (env: DRIVER_BRIDGE_URL; auto-discovered from bridge.json)
   --max-height <N>        MP4 max encoded height (default: 1280; 0 = native)
   --bitrate <bps>         MP4 video bitrate (default: 1500000)
   --hd                    Use native resolution + 3.5 Mbps preset
@@ -30,7 +31,8 @@ Options:
   --step <sec>            Sampling step for montage (default: 0.25)
   --max-frames <N>        Max tiles on montage (default: 12)
   --cols <N>              Grid columns for montage (default: 4)
-  --wait                  Wait for ack receipt on act.sh (iOS)
+  --wait                  Wait for ack receipt on act.sh (default: enabled)
+  --no-wait               Do not wait for ack receipt on act.sh
   --dry-run               Print full pipeline plan without executing
   -h, --help              Show this help message
 EOF
@@ -47,6 +49,7 @@ CAPTURE_ID="${CAPTURE_DEVICE_ID:-}"
 CAPTURE_DAEMON="${CAPTURE_DAEMON_URL:-}"
 ANDROID_SERIAL="${DEVICE_ID:-}"
 RECORDER_BIN="${RECORD_IPHONE_BIN:-}"
+BRIDGE_URL="${DRIVER_BRIDGE_URL:-}"
 MAX_HEIGHT=""
 BITRATE=""
 HD_FLAG=0
@@ -54,7 +57,7 @@ MONTAGE_MODE="smart"
 STEP_SEC="0.25"
 MAX_FRAMES=12
 COLS=4
-WAIT_ACK=0
+WAIT_ACK=1
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -70,6 +73,7 @@ while [[ $# -gt 0 ]]; do
     --capture-daemon) CAPTURE_DAEMON="${2:?missing value for --capture-daemon}"; shift 2 ;;
     --device-id) ANDROID_SERIAL="${2:?missing value for --device-id}"; shift 2 ;;
     --recorder-bin) RECORDER_BIN="${2:?missing value for --recorder-bin}"; shift 2 ;;
+    --bridge) BRIDGE_URL="${2:?missing value for --bridge}"; shift 2 ;;
     --max-height) MAX_HEIGHT="${2:?missing value for --max-height}"; shift 2 ;;
     --bitrate) BITRATE="${2:?missing value for --bitrate}"; shift 2 ;;
     --hd) HD_FLAG=1; shift ;;
@@ -78,14 +82,16 @@ while [[ $# -gt 0 ]]; do
     --max-frames) MAX_FRAMES="${2:?missing value for --max-frames}"; shift 2 ;;
     --cols) COLS="${2:?missing value for --cols}"; shift 2 ;;
     --wait) WAIT_ACK=1; shift ;;
+    --no-wait) WAIT_ACK=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
+    -*) echo "Error: unknown option '$1' (pass '--' before action commands)." >&2; usage >&2; exit 2 ;;
     *) break ;;
   esac
 done
 
-SAFE_ID="$(echo "$CASE_ID" | tr -c 'A-Za-z0-9_-' '_')"
+SAFE_ID="$(printf '%s' "$CASE_ID" | tr -c 'A-Za-z0-9_-' '_')"
 [[ -z "$TITLE" ]] && TITLE="$CASE_ID"
 VIDEO="$OUT_DIR/videos/${SAFE_ID}.mp4"
 TIMELINE="$OUT_DIR/timelines/${SAFE_ID}.jsonl"
@@ -101,6 +107,23 @@ if [[ -z "$RECORDER_BIN" ]]; then
   else
     RECORDER_BIN="record_iphone"
   fi
+fi
+
+if [[ "$PLATFORM" == "ios" && -z "$BRIDGE_URL" && -f "$CACHE_ROOT/bridge.json" ]]; then
+  BRIDGE_URL="$(python3 - "$CACHE_ROOT/bridge.json" <<'PY'
+import json, os, sys
+from pathlib import Path
+try:
+    d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    url = str(d.get("url") or "").strip().rstrip("/")
+    pid = d.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        os.kill(pid, 0)
+    print(url)
+except Exception:
+    pass
+PY
+)"
 fi
 
 if [[ "$PLATFORM" == "ios" && -z "$CAPTURE_DAEMON" && -z "$DEVICE_NAME" && -z "$CAPTURE_ID" ]]; then
@@ -140,10 +163,10 @@ else
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  python3 - "$CASE_ID" "$PLATFORM" "$VIDEO" "$TIMELINE" "$MONTAGE" "$METRICS" "$REC_LOG" "$MONTAGE_MODE" "$STEP_SEC" "$RECORD_TRANSPORT" "$CAPTURE_DAEMON" "$HD_FLAG" "${rec_cmd[@]}" -- "$@" <<'PY'
+  python3 - "$CASE_ID" "$PLATFORM" "$VIDEO" "$TIMELINE" "$MONTAGE" "$METRICS" "$REC_LOG" "$MONTAGE_MODE" "$STEP_SEC" "$RECORD_TRANSPORT" "$CAPTURE_DAEMON" "$HD_FLAG" "$BRIDGE_URL" "$WAIT_ACK" "${rec_cmd[@]}" -- "$@" <<'PY'
 import json, sys
 sep = sys.argv.index("--")
-rec_cmd = sys.argv[13:sep]
+rec_cmd = sys.argv[15:sep]
 cmds = sys.argv[sep+1:]
 print(json.dumps({
     "dry_run": True,
@@ -151,6 +174,8 @@ print(json.dumps({
     "platform": sys.argv[2],
     "record_transport": sys.argv[10],
     "capture_daemon": sys.argv[11] or None,
+    "bridge": sys.argv[13] or None,
+    "wait_ack": sys.argv[14] == "1",
     "hd": sys.argv[12] == "1",
     "record_cmd": rec_cmd,
     "video": sys.argv[3],
@@ -256,6 +281,7 @@ fi
 
 if [[ $# -gt 0 ]]; then
   act_args=(--platform "$PLATFORM" --timeline "$TIMELINE")
+  [[ "$PLATFORM" == "ios" && -n "$BRIDGE_URL" ]] && act_args+=(--bridge "$BRIDGE_URL")
   [[ "$WAIT_ACK" -eq 1 ]] && act_args+=(--wait)
   bash "$SCRIPT_DIR/act.sh" "${act_args[@]}" "$@" >/dev/null
 fi

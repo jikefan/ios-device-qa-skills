@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "ios-device-qa",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "description": "High-speed real iOS & Android device QA engine with zero-xcodegen persistent XCUITest remote, USB-first usbmuxd bridge with automatic Wi-Fi fallback, hot-stream CoreMediaIO capture daemon (GPU-scaled snapshots, compact 720p FastStart MP4), pre-compiled hardware-scaled frame extraction, parallel post-processing, smart keyframes, video metrics, LAN chaos proxy, YAML scenarios, and Markdown reports. 面向 AI Agent 的极速双端真机批量验收引擎。",
       "source": "./"
     }

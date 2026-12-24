@@ -50,7 +50,7 @@ bash "$S/record_and_inspect.sh" --id case01 --title "Case 01" --seconds 35 --pos
 - **`record_iphone`**：`--list`｜`--daemon [--port 4191]`｜`--snapshot out.png`｜`--output out.mp4 --seconds N [--max-height 1280] [--bitrate 1500000] [--hd] [--name substr|--device-id id]`（**默认 720p/1.5Mbps FastStart 轻体积秒传秒播，传 `--hd` 切原画**；收到第 1 帧后才开始倒计时）
 - **`setup_driver.sh`**：默认注入 `DRIVER_USB_PORT=18766` 并预编译缓存 `record_iphone` 与 `extract_frames`；若同时传 `--bridge-url http://<LAN_IP>:4189`，会在 `.env.device` 拆分写入 `DRIVER_BRIDGE_LAN_URL`（手机 Wi-Fi 兜底）和 `DRIVER_BRIDGE_URL=http://127.0.0.1:4189`（Mac `act.sh` 用）。
 - **`screen.py`**：`--out <prefix> [--platform ios|android] [--backend auto|daemon|record_iphone|dvt|adb] [--daemon-url <url>] [--full-res] [--grid] [--ref-width 390] [--ref-height 844]`（走热流时默认带 `?max_height=640` GPU 缩放）
-- **`record_and_inspect.sh`**：支持 `--max-height`、`--bitrate`、`--hd`；录完后**并行**运行 `build_montage.py` 与 `analyze_video.py`（均复用预编译 `extract_frames` 硬件缩放抽帧）。
+- **`record_and_inspect.sh`**：支持 `--bridge`（自动读取 `bridge.json`）、默认开启 `--wait`（`--no-wait` 可关）、严格拒绝未知 `--*` 参数；支持 `--max-height`、`--bitrate`、`--hd`；录完后**并行**运行 `build_montage.py` 与 `analyze_video.py`（均复用预编译 `extract_frames` 硬件缩放抽帧）。
 - **`build_montage.py`**：`<video> <out.jpg> --mode smart|fixed --step 0.25 --max-frames 12 --cols 4 [--timeline <jsonl>]`
 - **`analyze_video.py`**：`<video> [--timeline <jsonl>] [--out-json <file>]`
 - **`qa_proxy.mjs`**：`--upstream <https://...> --dist <dir> --port 4173`（回环混沌：`/__qa/throttle`、`/__qa/fault`、`/__qa/drop-ws`、`/__qa/reset`）

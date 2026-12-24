@@ -303,6 +303,7 @@ export function createBridgeServer({
 }
 
 function parseCliArgs(argv) {
+  const defaultCacheDir = process.env.IOS_QA_CACHE_DIR || path.join(os.homedir(), '.cache', 'ios-device-qa')
   const opts = {
     host: '0.0.0.0',
     port: 4189,
@@ -312,7 +313,7 @@ function parseCliArgs(argv) {
     usbDevicePort: Number(process.env.DRIVER_USB_PORT || 18766),
     usbLocalPort: Number(process.env.DRIVER_USB_LOCAL_PORT || 0),
     usbmuxSocket: process.env.USBMUXD_SOCKET || DEFAULT_USBMUX_SOCKET,
-    stateFile: '',
+    stateFile: path.join(defaultCacheDir, 'bridge.json'),
     printTokenJson: false,
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -326,9 +327,10 @@ function parseCliArgs(argv) {
     else if (a === '--usb-local-port') opts.usbLocalPort = Number(argv[++i] || 0)
     else if (a === '--usbmux-socket') opts.usbmuxSocket = argv[++i] || DEFAULT_USBMUX_SOCKET
     else if (a === '--state-file') opts.stateFile = argv[++i] || ''
+    else if (a === '--no-state-file') opts.stateFile = ''
     else if (a === '--print-token-json') opts.printTokenJson = true
     else if (a === '--help' || a === '-h') {
-      console.log('Usage: driver_bridge.mjs [--host 0.0.0.0] [--port 4189] [--transport auto|usb|wifi] [--udid id] [--usb-device-port 18766] [--usb-local-port 0] [--usbmux-socket path] [--state-file path] [--print-token-json]')
+      console.log('Usage: driver_bridge.mjs [--host 0.0.0.0] [--port 4189] [--transport auto|usb|wifi] [--udid id] [--usb-device-port 18766] [--usb-local-port 0] [--usbmux-socket path] [--state-file path|--no-state-file] [--print-token-json]')
       process.exit(0)
     }
   }
@@ -353,6 +355,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       url: `http://127.0.0.1:${port}`,
       lanUrl: `http://${lanIp}:${port}`,
       port,
+      pid: process.pid,
       transport: opts.transport,
       usbDevicePort: opts.usbDevicePort,
       usbLocalPort: opts.usbLocalPort,
@@ -361,6 +364,22 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       fs.mkdirSync(path.dirname(opts.stateFile), { recursive: true })
       fs.writeFileSync(opts.stateFile, JSON.stringify({ ...info, token }, null, 2) + '\n', { mode: 0o600 })
     }
+    const cleanupState = () => {
+      if (!opts.stateFile) return
+      try {
+        const cur = JSON.parse(fs.readFileSync(opts.stateFile, 'utf8'))
+        if (cur && cur.pid === process.pid) {
+          fs.unlinkSync(opts.stateFile)
+        }
+      } catch {}
+    }
+    const handleSignal = () => {
+      cleanupState()
+      server.close(() => process.exit(0))
+      setTimeout(() => process.exit(0), 500).unref()
+    }
+    process.on('SIGINT', handleSignal)
+    process.on('SIGTERM', handleSignal)
     if (opts.printTokenJson) {
       console.log(JSON.stringify({ ...info, token }))
     } else {
