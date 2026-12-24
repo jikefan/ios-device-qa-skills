@@ -1,98 +1,67 @@
-# Interactive Device Driver Setup Guide (iOS & Android)
+# Interactive Device Driver Setup Guide (iOS & Android, v1.1)
 
-This guide explains how to bootstrap [InteractiveDeviceDriverTests.swift](../scripts/InteractiveDeviceDriverTests.swift) once and reuse it across every batch QA session, plus how to switch seamlessly to Android via `adb`.
+This guide covers zero-`xcodegen` driver bootstrapping, the low-latency HTTP long-poll bridge (`driver_bridge.mjs`), `record_iphone --snapshot`, and Android `adb` parity.
 
-## 1. Zero-Config iOS Setup (`setup_driver.sh`)
+## 1. Zero-`xcodegen` iOS Setup & Persistent Cache (`setup_driver.sh`)
 
-Prerequisites on macOS: Xcode (`xcrun devicectl`), a paired unlocked iPhone, and `xcodegen` (`brew install xcodegen`).
+No `xcodegen` needed — `driver-template/DeviceQADriver.xcodeproj` is bundled directly. Builds and compiled `record_iphone` are cached under `~/.cache/ios-device-qa/` and reused instantly across sessions.
 
 ```bash
-bash skills/ios-device-qa/scripts/setup_driver.sh \
-  --target-bundle com.example.app \
-  --work-dir ./qa-driver
+# 1) One-command environment discovery & recorder pre-compile
+bash skills/ios-device-qa/scripts/doctor.sh --target-bundle com.example.app --json
 
-source ./qa-driver/.env.device
+# 2) Build once into ~/.cache/ios-device-qa/driver (skips rebuild when fingerprint matches)
+bash skills/ios-device-qa/scripts/setup_driver.sh --target-bundle com.example.app
+source ~/.cache/ios-device-qa/driver/.env.device
 ```
 
-What `setup_driver.sh` automates:
-1. Auto-detects your Apple Development Team ID via `security find-identity` (or pass `--team-id`).
-2. Auto-detects a paired iOS device via `xcrun devicectl list devices --json-output` (or pass `--udid` / `--device-id`).
-3. Materializes the minimal `driver-template/` + `InteractiveDeviceDriverTests.swift`.
-4. Runs `xcodegen generate` and one-time `xcodebuild build-for-testing`.
-5. Patches the generated `.xctestrun` (v1 or v2) via [patch_xctestrun.py](../scripts/patch_xctestrun.py) to force `keepAlways` attachments and inject `TARGET_BUNDLE_ID`.
-6. Writes `<work-dir>/.env.device` ready to `source`.
+Use `--force` to rebuild explicitly, or `--dry-run` to preview without calling Xcode.
 
-Use `--dry-run` to preview the exact plan without running Xcode.
+## 2. Dual-Transport Control Channel (`driver_bridge.mjs` vs File Poll)
 
-## 2. Command Protocol & Sync Ack Receipts
+When recording USB 60fps video concurrently, frequent `xcrun devicectl device copy` calls can compete for CoreDevice transport and trigger `Mercury.error` disconnects. Start the zero-dependency HTTP bridge once:
 
-Each push via [act.sh](../scripts/act.sh) writes a file to `Documents/<DRIVER_CMD_FILE>` inside the runner sandbox:
-- Line 1: unique monotonic nanosecond nonce
-- Lines 2+: one command per line
+```bash
+node skills/ios-device-qa/scripts/driver_bridge.mjs \
+  --port 4189 --state-file ~/.cache/ios-device-qa/bridge.json --print-token-json
+```
 
-After every batch, the driver writes a JSON receipt to `Documents/<DRIVER_ACK_FILE>` containing `nonce`, `status`, `started_ms`, `finished_ms`, `duration_ms`, `bundle`, `foreground`, `screen` (`[w, h]`), and `commands`.
+Pass `--bridge-url http://<LAN_IP>:4189 --bridge-token <tok>` to `setup_driver.sh`, then export `DRIVER_BRIDGE_URL=http://127.0.0.1:4189`. `act.sh` automatically switches to the HTTP bridge (<100ms round-trip, zero `devicectl` contention).
+
+Start the persistent runner with auto-restart enabled:
+
+```bash
+bash skills/ios-device-qa/scripts/run_record.sh \
+  --run-id sweep1 --udid "$UDID" --xctestrun "$XCTESTRUN" --test-id "$TEST_ID" \
+  --out-dir ./qa-runs --auto-restart --max-restarts 5 &
+```
+
+When `DRIVER_BRIDGE_URL` is omitted, the runner seamlessly falls back to `Documents/device_qa_cmd` polling.
+
+## 3. Command Protocol
 
 | Command | Arguments | Behavior (iOS / Android) |
 | :--- | :--- | :--- |
 | `bundle` | `<bundle_id>` | Switch target app at runtime |
-| `activate` | `[pkg]` | Bring target app to foreground (`monkey` on Android) |
-| `terminate` | `[pkg]` | Kill target app (`am force-stop` on Android) |
+| `activate` / `terminate` | `[pkg]` | Bring to foreground or kill target app |
 | `tap` / `tapn` | `<x> <y>` | Tap in reference points or normalized `[0..1]` |
-| `press` / `pressn` | `<x> <y> <sec>` | Long press in points or normalized `[0..1]` |
-| `drag` / `dragn` | `<x1> <y1> <x2> <y2> <vel>` | Drag gesture with velocity |
-| `type` | `<text...>` | Type text into focused field (`input text` on Android) |
-| `home` | — | Send app to background (`input keyevent 3` on Android) |
+| `press` / `pressn` | `<x> <y> <sec>` | Long press |
+| `drag` / `dragn` | `<x1> <y1> <x2> <y2> <vel>` | Drag gesture (use `nx=0.96` right gutter to avoid center widgets & left swipe-back) |
+| `type` | `<text...>` | Type text into focused field |
+| `home` | — | Send app to background |
 | `openurl` | `<url>` | Open URL / deep link (`iOS 16.4+` / `am start` on Android) |
-| `info` | — | Report active window dimensions & foreground status (`wm size` on Android) |
-| `wait` | `<sec>` | Sleep up to 120s (supports long camera/background-stay tests) |
+| `info` | — | Report active window dimensions & foreground status |
+| `wait` | `<sec>` | Sleep up to 120s |
 | `shot` | `<name>` | Attach screenshot (`keepAlways`, iOS) |
-| `stop` | — | Exit persistent loop cleanly & finalize `.xcresult` |
+| `stop` | — | Exit loop cleanly & finalize `.xcresult` |
 
-Example with sync ack + timeline logging:
+## 4. Instant Probe (`--snapshot --grid`) & Single-Turn Pipeline
 
-```bash
-bash skills/ios-device-qa/scripts/act.sh --wait --timeline ./timelines/demo.jsonl \
-  "tapn 0.50 0.50" "wait 0.4" "type hello world" "home" "wait 1.0" "activate"
-```
-
-## 3. Coordinate-Grid Probing (`screen.py --grid`)
-
-```bash
-# iOS (DVT instant thumbnail with 0.1..0.9 ruler grid)
-.venv/bin/python skills/ios-device-qa/scripts/screen.py --out ./probes/step1 --grid
-
-# Android (adb exec-out screencap)
-python3 skills/ios-device-qa/scripts/screen.py --platform android --out ./probes/step1 --grid
-```
-
-## 4. Capture Modes
-
-| Mode | Tool | Best For |
-| :--- | :--- | :--- |
-| **Explore / align coords** | [screen.py](../scripts/screen.py) `--grid` | 1–2s UI probing with ~40–60KB JPEG ruler thumbnails |
-| **iOS USB 60fps video** | [record_iphone.swift](../scripts/record_iphone.swift) | Animations, loading states, E2E acceptance MP4 (`SIGINT` safe finalize) |
-| **Android video** | [record_android.sh](../scripts/record_android.sh) | `adb screenrecord` MP4 capture with automatic pull & cleanup |
-| **iOS wireless fallback** | [run_record.sh](../scripts/run_record.sh) + `shot` | Export `.xcresult` screenshot attachments without USB |
-
-## 5. LAN Reverse-Proxy & Chaos Injection (`qa_proxy.mjs`)
-
-For Hybrid / WKWebView apps, serve your newly built frontend bundle over LAN while proxying API/WS traffic to a non-prod staging backend:
-
-```bash
-node skills/ios-device-qa/scripts/qa_proxy.mjs \
-  --upstream https://staging.example.com --dist ./web/dist --port 4173
-```
-
-Loopback-only (`127.0.0.1`) chaos endpoints (never logs `Authorization` / `Cookie` headers):
-- `GET /__qa/status`
-- `POST /__qa/throttle` (`{"delayMs": 800, "pathPrefix": "/api/"}`)
-- `POST /__qa/fault` (`{"status": 502, "pathPrefix": "/api/save", "count": 1}`)
-- `POST /__qa/drop-ws`
-- `POST /__qa/reset`
-
-## 6. Troubleshooting
-
-- **`DEVICE_QA_NOT_FOREGROUND`**: Device locked or system dialog took focus; send `activate` after unlocking.
-- **Dimmed screens ignore the first tap**: Prefix taps on idle screens with `"tapn 0.50 0.50" "wait 0.35"`.
-- **WKWebView stalls / `CoreDevice Mercury 1001`**: Never re-introduce `app.snapshot()` or `descendants()` into the driver loop.
-- **Recording not found**: Run `./record_iphone --list` after plugging in USB and trusting the Mac.
+- **Probe**: `screen.py --out ./probes/p1 --grid` automatically prefers `record_iphone --snapshot` (~0.8s, zero `pymobiledevice3` venv needed), falling back to DVT if unavailable.
+- **Record + montage + analyze in one call**:
+  ```bash
+  bash skills/ios-device-qa/scripts/record_and_inspect.sh \
+    --id case01 --title "Case 01" --seconds 35 --post-wait 1.5 --out-dir ./qa-out \
+    -- "tapn 0.50 0.50" "wait 0.35" "dragn 0.96 0.78 0.96 0.22 1800"
+  ```
+- **First-frame countdown fix**: `record_iphone` now waits for the first captured video frame before starting the `--seconds` countdown, preventing 0-frame failures on short captures.

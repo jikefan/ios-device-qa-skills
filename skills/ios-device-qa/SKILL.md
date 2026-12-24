@@ -1,117 +1,62 @@
 ---
 name: ios-device-qa
 description: >-
-  High-speed real iOS & Android device automation, persistent command-driven XCUITest
-  remote with JSON acks and timeline logging, coordinate-grid thumbnail probing,
-  60fps USB / adb video recording, smart idle-collapsing keyframe contact sheets with
-  action watermarks, video responsiveness analytics, LAN chaos proxy, YAML scenario
-  runner, and Markdown QA report generation. Use for batch bug fixing and real-device
-  video acceptance (「真机批量验收」「iOS/Android 真机录屏验收」「常驻 XCUITest 驱动」).
+  High-speed real iOS & Android device automation with zero-xcodegen embedded
+  XCUITest driver, low-latency HTTP long-poll control bridge, instant USB
+  --snapshot + --grid probing, single-turn record_and_inspect video pipeline,
+  smart idle-collapsing keyframe contact sheets with action watermarks, video
+  responsiveness analytics, LAN chaos proxy, YAML scenario runner, and Markdown
+  QA report generation. Use for batch bug fixing and real-device video acceptance
+  (「真机批量验收」「iOS/Android 真机录屏验收」「常驻 XCUITest 驱动」).
 user-invocable: true
 ---
 
-# High-Speed Real iOS & Android Device QA Engine (v1.0)
+# High-Speed Real iOS & Android Device QA Engine (v1.1)
 
-把**批量修 Bug**和**物理真机视频验收**压成一套高速、低上下文开销、可量化、可复跑的闭环引擎。核心思想：**并行改代码、串行一趟过真机、常驻遥控带回执、标尺小图一次点准、智能抽帧 + 客观性能指标、YAML 剧本永久回归**。
+把**批量修 Bug**和**物理真机视频验收**压成 **4 分钟级**的闭环引擎。核心原则：**1 命令摸底、零 `xcodegen` 缓存复用、HTTP 长轮询告别 CoreDevice 掉线、0.8s 标尺快照一次点准、录屏+抽帧+性能分析单轮完成**。
 
-## 为什么传统 Agent 真机验收这么慢
-
-| 环节 | 慢做法（常见反模式） | 本 Skill 的快做法（v1.0） |
-| :--- | :--- | :--- |
-| **首次接入** | 手动建 Xcode UITest 工程、查 UDID 与证书 | [setup_driver.sh](./scripts/setup_driver.sh) 一条命令生成并编译 `.env.device` |
-| **真机操控** | 改坐标 → 重编 Swift → 盲 `sleep` | [InteractiveDeviceDriverTests.swift](./scripts/InteractiveDeviceDriverTests.swift) + [act.sh](./scripts/act.sh) `--wait` 同步回执 & `timeline.jsonl`（支持 `type`/`home`/`openurl` + Android `adb`） |
-| **探查坐标** | 看着白图盲估，经常偏 20–40px 重试 2–3 轮 | [screen.py](./scripts/screen.py) `--grid` 叠加 `0.1–0.9` 与点位标尺，一次点准 |
-| **Hybrid / 弱网** | 改一点 CSS 就重编 iOS 包，无法复现断网/502 | [qa_proxy.mjs](./scripts/qa_proxy.mjs) 零依赖局域网反代 + 脱敏日志 + 混沌注入 |
-| **抽帧看视频** | 手工猜 `--start/--end/--step`，反复重抽 | [build_montage.py](./scripts/build_montage.py) `--mode smart --timeline ...` 自动折叠静止段并印动作水印 |
-| **性能判定** | 肉眼猜“是不是变快了、有没有重播” | [analyze_video.py](./scripts/analyze_video.py) 量化 `first_paint_ms`、`settle_ms`、`motion_bursts` 与重播告警 |
-| **回归与汇报** | 一次性手工操作、口头写结论 | [run_scenario.py](./scripts/run_scenario.py) YAML 剧本复跑 + [pack_report.py](./scripts/pack_report.py) 自动出 Markdown 验收单 |
-
-## 6 条铁律（不可违背）
-
-1. **编一次，一直控（Compile Once, Drive Forever）**：启动一次常驻 `testInteractive`（默认保活 20 分钟），全程用 `act.sh --wait --timeline ...` 推指令并拿 JSON 回执。
-2. **先标尺探路，再一次录成（Grid Probe First, Record Once）**：调坐标一律用 `screen.py --grid` 产出带标尺缩略图（~40–60KB）；确认无误后再录最终 MP4。
-3. **复杂 WKWebView 禁遍历无障碍树**：禁止在 WKWebView 里调 `app.snapshot()` / `descendants()`，只用点位或归一化坐标。
-4. **代码并行、真机串行**：正交 git worktree 并行修 + CI 全绿 → 1 个集成验证包（或 `qa_proxy.mjs` 热更前端）→ 单趟串行录完。
-5. **客观指标 + 关键帧双门禁**：先跑 `analyze_video.py` 校验耗时/重播告警，再用 `build_montage.py --mode smart` 实际看关键帧，未查图绝不签 PASS。
-6. **上下文卫生与干净收尾**：探路图用 `.jpg`（`<= 60KB`），拼图默认 `.jpg`；验收完发送 `act.sh "stop"`、重置测试库和 `qa_proxy.mjs` 规则、清理临时 worktree。
-
-## 标准 6 步工作流
-
-### Step 1：按正交目录拆分并行修复泳道
-
-参考 [batch-qa-playbook.md](./references/batch-qa-playbook.md)：先排除无关项与他方负责人项，把缺陷拆到互不冲突的 git worktree 并行修复，全部 CI 绿灯后再合入集成验证环境。
-
-### Step 2：一条命令初始化真机驱动（iOS / Android）
-
-完整说明见 [interactive-driver-guide.md](./references/interactive-driver-guide.md)。
+## ⚡ 3 命令极速速查（无需读脚本源码）
 
 ```bash
-# iOS：自动探测已配对 iPhone 与本机签名，一键生成、编译、打补丁并输出 .env.device
-bash skills/ios-device-qa/scripts/setup_driver.sh \
-  --target-bundle com.example.app \
-  --work-dir ./qa-driver
-source ./qa-driver/.env.device
+S=~/.agents/skills/ios-device-qa/scripts
 
-# 编译 macOS USB 60fps 录屏工具（无 ffmpeg 依赖）
-swiftc -O skills/ios-device-qa/scripts/record_iphone.swift -o ./record_iphone
+# 1) 单命令摸底 + 自动编译缓存 record_iphone + 检测已配对真机与驱动缓存（替代 10+ 轮摸底）
+bash "$S/doctor.sh" --target-bundle com.example.app --json
+# 首次若 driver_cached=false，直接加 --build-missing 或跑 setup_driver.sh（无需 xcodegen！）
+bash "$S/setup_driver.sh" --target-bundle com.example.app && source ~/.cache/ios-device-qa/driver/.env.device
+
+# 2) 秒级带标尺缩略图探路（自动优先用 record_iphone --snapshot，零 pymobiledevice3 依赖）
+python3 "$S/screen.py" --out ./probes/step1 --grid
+
+# 3) 单轮完成 录屏 → 执行手势 → 封尾 → 智能抽帧拼图 → 性能分析 JSON（每段省 2 轮 LLM 往返）
+bash "$S/record_and_inspect.sh" --id case01 --title "Case 01" --seconds 35 --post-wait 1.5 \
+  --out-dir ./qa-out -- "tapn 0.50 0.50" "wait 0.35" "dragn 0.96 0.78 0.96 0.22 1800"
 ```
 
-> Android 无需编译驱动，直接设置 `export PLATFORM="android"` 与 `export DEVICE_ID="<adb-serial>"` 即可复用 `act.sh`、`screen.py` 和 [record_android.sh](./scripts/record_android.sh)。
+## 常用参数速查
 
-### Step 3：启动常驻驱动 + 用 `--grid` 标尺小图快速探路
+- **`driver_bridge.mjs`**：`node "$S/driver_bridge.mjs" --port 4189 --state-file ./bridge.json --print-token-json`（给 `setup_driver.sh` 传 `--bridge-url http://<LAN_IP>:4189 --bridge-token <tok>`，指令延迟 `<100ms` 且不抢 CoreDevice 隧道）
+- **`run_record.sh`**：`--run-id <id> --udid <udid> --xctestrun <path> --test-id <id> --out-dir <dir> --auto-restart --max-restarts 5`
+- **`act.sh`**：`[--platform ios|android] [--bridge <url>] [--wait] [--timeline <jsonl>] [--dry-run] <cmd...>`
+  - 指令：`tap x y`｜`tapn nx ny`｜`press x y sec`｜`drag x1 y1 x2 y2 vel`｜`type text`｜`home`｜`openurl url`｜`info`｜`wait sec`｜`activate`｜`terminate`｜`shot name`｜`stop`
+- **`record_iphone`**：`--list`｜`--snapshot out.png`｜`--output out.mp4 --seconds N [--name substr|--device-id id]`（**收到第 1 帧后才开始倒计时**，避免 0-frame 报错）
+- **`screen.py`**：`--out <prefix> [--platform ios|android] [--backend auto|record_iphone|dvt|adb] [--grid] [--ref-width 390] [--ref-height 844]`
+- **`build_montage.py`**：`<video> <out.jpg> --mode smart|fixed --step 0.25 --max-frames 12 --cols 4 [--timeline <jsonl>]`
+- **`analyze_video.py`**：`<video> [--timeline <jsonl>] [--out-json <file>]`
+- **`qa_proxy.mjs`**：`--upstream <https://...> --dist <dir> --port 4173`（回环混沌：`/__qa/throttle`、`/__qa/fault`、`/__qa/drop-ws`、`/__qa/reset`）
+- **`run_scenario.py` / `pack_report.py`**：YAML 剧本复跑与 Markdown 验收单生成（见 [scenario-schema.md](./references/scenario-schema.md)）
 
-```bash
-bash skills/ios-device-qa/scripts/run_record.sh \
-  --run-id sweep1 --udid "$UDID" --xctestrun "$XCTESTRUN" --test-id "$TEST_ID" --out-dir ./qa-runs &
+## 6 条铁律 + 真实真机避坑
 
-# 秒级截带标尺缩略图（一次看准坐标）
-.venv/bin/python skills/ios-device-qa/scripts/screen.py --out ./probes/step1 --grid
+1. **先跑 `doctor.sh` 再动手**：跨会话直接复用 `~/.cache/ios-device-qa/` 里的已编驱动与 `record_iphone`，禁止再去 DerivedData 里翻旧版 `zf42cmd` 驱动。
+2. **优先 HTTP 控制桥**：USB 并发录屏时用 [driver_bridge.mjs](./scripts/driver_bridge.mjs) 推指令，避免 `devicectl copy` 抢隧道引发 `CoreDevice Mercury` 掉线；启动 `run_record.sh` 时加 `--auto-restart`。
+3. **滚屏走右侧安全边缘**：遇到中间带物理拖拽/轮播卡片的长页面，纵向滑屏优先用 **`nx=0.96`（`x=376`）**，既避开中间控件拦截，又避开左侧 `iOS` 侧滑返回。
+4. **熄屏/暗屏先唤醒**：静态页可能自动调暗并吞掉首击，操作顶部按钮前先 `"tapn 0.50 0.50" "wait 0.35"`。
+5. **复杂 WKWebView 禁遍历无障碍树**：禁止 `app.snapshot()` / `descendants()`，只用点位或归一化坐标。
+6. **双门禁 + 干净收尾**：必须看 [build_montage.py](./scripts/build_montage.py) 智能拼图 + [analyze_video.py](./scripts/analyze_video.py) 客观指标后才能签 PASS；收尾发 `act.sh "stop"`、重置测试数据与混沌规则。
 
-# 带 JSON 回执 + 自动记录 timeline.jsonl
-bash skills/ios-device-qa/scripts/act.sh --wait --timeline ./timelines/case01.jsonl \
-  "tapn 0.50 0.50" "wait 0.4" "type hello" "home" "wait 1.0" "activate"
-```
+## 参考文档
 
-### Step 4：（可选）启动零依赖局域网反代与混沌注入
-
-测 Hybrid WebView 热更、弱网延迟、断网重连或接口 502 容错时使用：
-
-```bash
-node skills/ios-device-qa/scripts/qa_proxy.mjs \
-  --upstream https://staging.example.com --dist ./web/dist --port 4173 &
-
-# 本机回环注入混沌（不记录 Authorization / Cookie）
-curl -s -X POST http://127.0.0.1:4173/__qa/throttle -d '{"delayMs":800,"pathPrefix":"/api/"}'
-curl -s -X POST http://127.0.0.1:4173/__qa/fault -d '{"status":502,"pathPrefix":"/api/save","count":1}'
-curl -s -X POST http://127.0.0.1:4173/__qa/drop-ws
-curl -s -X POST http://127.0.0.1:4173/__qa/reset
-```
-
-### Step 5：用智能关键帧 + 客观性能分析一次验收
-
-```bash
-# 智能折叠静止段 + 叠加操作水印
-python3 skills/ios-device-qa/scripts/build_montage.py \
-  ./videos/case01.mp4 ./montages/case01_smart.jpg \
-  --mode smart --title "Case 01" --timeline ./timelines/case01.jsonl
-
-# 量化 Click-to-First-Paint / Settle / 掉帧 / 异常重播
-python3 skills/ios-device-qa/scripts/analyze_video.py \
-  ./videos/case01.mp4 --timeline ./timelines/case01.jsonl --out-json ./metrics/case01.json
-```
-
-### Step 6：沉淀为 YAML 回归剧本 & 自动生成验收单
-
-剧本格式详见 [scenario-schema.md](./references/scenario-schema.md)。
-
-```bash
-# 复跑单条剧本（先 --dry-run 校验）
-python3 skills/ios-device-qa/scripts/run_scenario.py scenarios/case01.yaml --dry-run
-python3 skills/ios-device-qa/scripts/run_scenario.py scenarios/case01.yaml --out-dir ./qa-out
-
-# 汇总所有结果输出可贴 PR / 飞书的 Markdown 报告
-python3 skills/ios-device-qa/scripts/pack_report.py \
-  --results-dir ./qa-out/results --title "Release QA" \
-  --build "1.2.3" --commit "$(git rev-parse --short HEAD)" \
-  --device "iPhone 15" --out ./qa-out/REPORT.md
-```
+- [interactive-driver-guide.md](./references/interactive-driver-guide.md)：零 `xcodegen` 构建、HTTP 控制桥、Android `adb` 与排障
+- [batch-qa-playbook.md](./references/batch-qa-playbook.md)：并行修复泳道、单趟真机扫盘、分类门禁与证据回填
+- [scenario-schema.md](./references/scenario-schema.md)：声明式 YAML 剧本字段说明与报告汇总

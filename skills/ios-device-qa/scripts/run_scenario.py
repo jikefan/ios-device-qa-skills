@@ -138,7 +138,11 @@ def execute_scenario(plan: dict, out_dir: Path) -> dict:
                 rec_cmd.extend(["--device", str(rec_cfg["device_id"])])
             rec_proc = subprocess.Popen(rec_cmd)
         elif mode == "usb":
-            recorder_bin = rec_cfg.get("recorder_bin", "./record_iphone")
+            import os
+            cache_bin = Path(os.environ.get("IOS_QA_CACHE_DIR", Path.home() / ".cache/ios-device-qa")) / "bin/record_iphone"
+            recorder_bin = rec_cfg.get("recorder_bin") or os.environ.get("RECORD_IPHONE_BIN") or (
+                str(cache_bin) if cache_bin.is_file() else "./record_iphone"
+            )
             rec_cmd = [str(recorder_bin), "--output", plan["video"], "--seconds", seconds]
             if rec_cfg.get("device_name"):
                 rec_cmd.extend(["--name", str(rec_cfg["device_name"])])

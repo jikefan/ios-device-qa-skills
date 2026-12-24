@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Zero-config bootstrap for the persistent iOS XCUITest driver (XcodeGen + devicectl + build-for-testing).
+# Zero-config, zero-xcodegen bootstrap for the persistent iOS XCUITest driver.
+# Uses the embedded DeviceQADriver.xcodeproj and caches builds under ~/.cache/ios-device-qa/.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CACHE_ROOT="${IOS_QA_CACHE_DIR:-$HOME/.cache/ios-device-qa}"
 
 usage() {
   cat <<'EOF'
@@ -15,12 +17,15 @@ Options:
   --device-id <id>       CoreDevice identifier (auto-detected if omitted)
   --team-id <id>         Apple Development Team ID (auto-detected from local codesign identities)
   --bundle-prefix <pfx>  Prefix for driver host/test bundles (default: dev.iosqa.driver)
-  --work-dir <dir>       Directory to materialize project & derived data (default: ./qa-driver)
-  --dry-run              Print planned setup steps without running Xcode/XcodeGen
+  --work-dir <dir>       Cache/build directory (default: ~/.cache/ios-device-qa/driver)
+  --bridge-url <url>     Optional driver_bridge.mjs URL baked into .xctestrun
+  --bridge-token <tok>   Optional driver_bridge.mjs token baked into .xctestrun
+  --force                Force rebuild even if cached driver fingerprint matches
+  --dry-run              Print planned setup steps without running Xcode
   -h, --help             Show this help message
 
 Outputs:
-  <work-dir>/.env.device  Sourceable env vars (UDID, DEVICE_ID, RUNNER_BUNDLE_ID, XCTESTRUN, TARGET_BUNDLE_ID)
+  <work-dir>/.env.device  Sourceable env vars (UDID, DEVICE_ID, RUNNER_BUNDLE_ID, XCTESTRUN, RECORD_IPHONE_BIN)
 EOF
 }
 
@@ -29,7 +34,10 @@ UDID_VAL="${UDID:-}"
 DEVICE_ID_VAL="${DEVICE_ID:-}"
 TEAM_ID=""
 BUNDLE_PREFIX="dev.iosqa.driver"
-WORK_DIR="./qa-driver"
+WORK_DIR="$CACHE_ROOT/driver"
+BRIDGE_URL=""
+BRIDGE_TOKEN=""
+FORCE_BUILD=0
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -40,6 +48,9 @@ while [[ $# -gt 0 ]]; do
     --team-id) TEAM_ID="${2:?missing value for --team-id}"; shift 2 ;;
     --bundle-prefix) BUNDLE_PREFIX="${2:?missing value for --bundle-prefix}"; shift 2 ;;
     --work-dir) WORK_DIR="${2:?missing value for --work-dir}"; shift 2 ;;
+    --bridge-url) BRIDGE_URL="${2:?missing value for --bridge-url}"; shift 2 ;;
+    --bridge-token) BRIDGE_TOKEN="${2:?missing value for --bridge-token}"; shift 2 ;;
+    --force) FORCE_BUILD=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -53,30 +64,32 @@ if [[ -z "$TARGET_BUNDLE" ]]; then
 fi
 
 RUNNER_BUNDLE="${BUNDLE_PREFIX}.UITests.xctrunner"
+BIN_DIR="$CACHE_ROOT/bin"
+RECORDER_BIN="$BIN_DIR/record_iphone"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   cat <<EOF
 DRY_RUN SETUP PLAN:
   work_dir:        $WORK_DIR
+  cache_root:      $CACHE_ROOT
   target_bundle:   $TARGET_BUNDLE
   bundle_prefix:   $BUNDLE_PREFIX
   runner_bundle:   $RUNNER_BUNDLE
-  template_source: $SCRIPT_DIR/driver-template
+  recorder_bin:    $RECORDER_BIN
+  xcodegen:        NOT REQUIRED (uses embedded DeviceQADriver.xcodeproj)
+  template_source: $SCRIPT_DIR/driver-template/DeviceQADriver.xcodeproj
   driver_source:   $SCRIPT_DIR/InteractiveDeviceDriverTests.swift
   steps:
-    1. Copy driver-template + InteractiveDeviceDriverTests.swift into $WORK_DIR
-    2. Run xcodegen generate
+    1. Check driver.sha256 cache fingerprint (skip build when unchanged)
+    2. Copy embedded DeviceQADriver.xcodeproj + InteractiveDeviceDriverTests.swift into $WORK_DIR
     3. Run xcodebuild build-for-testing (derivedDataPath=$WORK_DIR/ui-derived)
     4. Run patch_xctestrun.py -> $WORK_DIR/ui-derived/Build/Products/patched.xctestrun
-    5. Write $WORK_DIR/.env.device
+    5. Compile/cache record_iphone -> $RECORDER_BIN
+    6. Write $WORK_DIR/.env.device
 EOF
   exit 0
 fi
 
-command -v xcodegen >/dev/null 2>&1 || {
-  echo "Error: xcodegen is required (brew install xcodegen)." >&2
-  exit 1
-}
 command -v xcrun >/dev/null 2>&1 || {
   echo "Error: Xcode command line tools (xcrun) are required." >&2
   exit 1
@@ -102,7 +115,7 @@ for d in devices:
     hw = d.get("hardwareProperties", {})
     cp = d.get("connectionProperties", {})
     if hw.get("platform") == "iOS" and cp.get("pairingState") == "paired":
-        if cp.get("tunnelState") in {"connected", "available", None} or d.get("visibilityClass"):
+        if cp.get("tunnelState") in {"connected", "available"}:
             print(d.get("identifier", ""), hw.get("udid", ""))
             raise SystemExit(0)
 print("", "")
@@ -113,27 +126,53 @@ PY
 fi
 
 if [[ -z "$UDID_VAL" ]]; then
-  echo "Error: no paired iPhone found; pass --udid and --device-id." >&2
+  echo "Error: no paired available iPhone found; pass --udid and --device-id." >&2
   exit 1
 fi
 
-mkdir -p "$WORK_DIR/HostApp" "$WORK_DIR/UITests"
-cp -R "$SCRIPT_DIR/driver-template/." "$WORK_DIR/"
-cp "$SCRIPT_DIR/InteractiveDeviceDriverTests.swift" "$WORK_DIR/UITests/InteractiveDeviceDriverTests.swift"
+mkdir -p "$WORK_DIR" "$BIN_DIR"
 
-export DEVELOPMENT_TEAM="$TEAM_ID"
-export DRIVER_BUNDLE_PREFIX="$BUNDLE_PREFIX"
+# Pre-compile/cache record_iphone once on macOS.
+if command -v swiftc >/dev/null 2>&1; then
+  if [[ ! -x "$RECORDER_BIN" || "$SCRIPT_DIR/record_iphone.swift" -nt "$RECORDER_BIN" ]]; then
+    swiftc -O "$SCRIPT_DIR/record_iphone.swift" -o "$RECORDER_BIN"
+  fi
+fi
 
-(
-  cd "$WORK_DIR"
-  xcodegen generate
-  xcodebuild build-for-testing \
-    -project DeviceQADriver.xcodeproj \
-    -scheme DeviceQADriverUITests \
-    -destination "id=$UDID_VAL" \
-    -derivedDataPath "$PWD/ui-derived" \
-    -allowProvisioningUpdates
-)
+driver_hash="$(python3 - "$SCRIPT_DIR/InteractiveDeviceDriverTests.swift" "$SCRIPT_DIR/driver-template/DeviceQADriver.xcodeproj/project.pbxproj" "$UDID_VAL" "$BUNDLE_PREFIX" "$TEAM_ID" <<'PY'
+import hashlib, sys
+from pathlib import Path
+h = hashlib.sha256()
+for p in sys.argv[1:3]:
+    h.update(Path(p).read_bytes())
+for s in sys.argv[3:]:
+    h.update(s.encode("utf-8"))
+print(h.hexdigest())
+PY
+)"
+
+stamp_file="$WORK_DIR/driver.sha256"
+patched_xctestrun="$WORK_DIR/ui-derived/Build/Products/patched.xctestrun"
+
+if [[ "$FORCE_BUILD" -eq 0 && -f "$stamp_file" && "$(cat "$stamp_file")" == "$driver_hash" && -d "$WORK_DIR/ui-derived/Build/Products" ]]; then
+  echo "Reusing cached driver build ($WORK_DIR)"
+else
+  mkdir -p "$WORK_DIR/HostApp" "$WORK_DIR/UITests"
+  cp -R "$SCRIPT_DIR/driver-template/." "$WORK_DIR/"
+  cp "$SCRIPT_DIR/InteractiveDeviceDriverTests.swift" "$WORK_DIR/UITests/InteractiveDeviceDriverTests.swift"
+  (
+    cd "$WORK_DIR"
+    xcodebuild build-for-testing \
+      -project DeviceQADriver.xcodeproj \
+      -scheme DeviceQADriverUITests \
+      -destination "id=$UDID_VAL" \
+      -derivedDataPath "$PWD/ui-derived" \
+      -allowProvisioningUpdates \
+      DEVELOPMENT_TEAM="$TEAM_ID" \
+      DRIVER_BUNDLE_PREFIX="$BUNDLE_PREFIX"
+  )
+  echo "$driver_hash" > "$stamp_file"
+fi
 
 raw_xctestrun="$(find "$WORK_DIR/ui-derived/Build/Products" -maxdepth 1 -name '*.xctestrun' ! -name 'patched.xctestrun' | head -n 1)"
 if [[ -z "$raw_xctestrun" ]]; then
@@ -141,11 +180,14 @@ if [[ -z "$raw_xctestrun" ]]; then
   exit 1
 fi
 
-patched_xctestrun="$WORK_DIR/ui-derived/Build/Products/patched.xctestrun"
-python3 "$SCRIPT_DIR/patch_xctestrun.py" \
-  --input "$raw_xctestrun" \
-  --output "$patched_xctestrun" \
+patch_args=(
+  --input "$raw_xctestrun"
+  --output "$patched_xctestrun"
   --env "TARGET_BUNDLE_ID=$TARGET_BUNDLE"
+)
+[[ -n "$BRIDGE_URL" ]] && patch_args+=(--env "DRIVER_BRIDGE_URL=$BRIDGE_URL")
+[[ -n "$BRIDGE_TOKEN" ]] && patch_args+=(--env "DRIVER_BRIDGE_TOKEN=$BRIDGE_TOKEN")
+python3 "$SCRIPT_DIR/patch_xctestrun.py" "${patch_args[@]}"
 
 cat > "$WORK_DIR/.env.device" <<EOF
 export PLATFORM="ios"
@@ -155,6 +197,10 @@ export RUNNER_BUNDLE_ID="$RUNNER_BUNDLE"
 export TARGET_BUNDLE_ID="$TARGET_BUNDLE"
 export XCTESTRUN="$patched_xctestrun"
 export TEST_ID="DeviceQADriverUITests/InteractiveDeviceDriverTests/testInteractive"
+export RECORD_IPHONE_BIN="$RECORDER_BIN"
 EOF
+if [[ -n "$BRIDGE_URL" ]]; then
+  echo "export DRIVER_BRIDGE_URL=\"$BRIDGE_URL\"" >> "$WORK_DIR/.env.device"
+fi
 
 echo "Driver ready! Source environment with: source $WORK_DIR/.env.device"

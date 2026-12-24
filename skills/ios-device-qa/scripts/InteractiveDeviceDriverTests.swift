@@ -1,12 +1,12 @@
 import Foundation
 import XCTest
 
-/// Persistent, command-driven XCUITest remote controller with JSON ack receipts.
+/// Persistent, dual-transport XCUITest remote controller with JSON ack receipts.
 ///
-/// Compile once with `build-for-testing`, launch `testInteractive`, and push
-/// plain-text command batches into `Documents/<DRIVER_CMD_FILE>` using `act.sh`.
-/// Each batch writes a JSON receipt to `Documents/<DRIVER_ACK_FILE>` so callers
-/// never need blind `sleep` loops and can record exact click timestamps.
+/// Transport modes:
+/// 1. Low-latency HTTP long-poll (`DRIVER_BRIDGE_URL` + `DRIVER_BRIDGE_TOKEN`), avoiding
+///    `xcrun devicectl device copy` contention with USB screen recording.
+/// 2. Sandbox file polling fallback (`Documents/<DRIVER_CMD_FILE>`).
 ///
 /// Deliberately avoids `app.snapshot()` and `app.descendants(...)` so complex
 /// WKWebView screens never stall or trigger CoreDevice timeouts.
@@ -19,6 +19,8 @@ final class InteractiveDeviceDriverTests: XCTestCase {
         let cmdFileName = cmdFileRaw.isEmpty ? "device_qa_cmd" : cmdFileRaw
         let ackFileRaw = env["DRIVER_ACK_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let ackFileName = ackFileRaw.isEmpty ? "device_qa_ack" : ackFileRaw
+        let bridgeURLRaw = env["DRIVER_BRIDGE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let bridgeToken = env["DRIVER_BRIDGE_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let timeoutSec = Double(env["DRIVER_TIMEOUT_SEC"] ?? "") ?? 1200.0
         let pollSec = max(0.05, Double(env["DRIVER_POLL_SEC"] ?? "") ?? 0.18)
         let refWidth = max(1.0, Double(env["DRIVER_REF_WIDTH"] ?? "") ?? 390.0)
@@ -34,6 +36,9 @@ final class InteractiveDeviceDriverTests: XCTestCase {
         let ackURL = docsDir.appendingPathComponent(ackFileName)
         let deadline = Date().addingTimeInterval(timeoutSec)
         var lastPayload = (try? String(contentsOf: cmdURL, encoding: .utf8)) ?? ""
+        var lastBridgeNonce = ""
+        let useBridge = !bridgeURLRaw.isEmpty
+        let trimmedBridge = bridgeURLRaw.hasSuffix("/") ? String(bridgeURLRaw.dropLast()) : bridgeURLRaw
 
         func nowEpochMs() -> Int64 {
             return Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
@@ -54,6 +59,50 @@ final class InteractiveDeviceDriverTests: XCTestCase {
             return [0, 0]
         }
 
+        func postBridgeAck(_ data: Data) {
+            guard useBridge,
+                  var comps = URLComponents(string: "\(trimmedBridge)/ack") else { return }
+            comps.queryItems = [URLQueryItem(name: "token", value: bridgeToken)]
+            guard let url = comps.url else { return }
+            var req = URLRequest(url: url, timeoutInterval: 5.0)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = data
+            let sem = DispatchSemaphore(value: 0)
+            URLSession.shared.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
+            _ = sem.wait(timeout: .now() + 5.0)
+        }
+
+        func pollBridgeBatch() -> (String, [String])? {
+            guard useBridge,
+                  var comps = URLComponents(string: "\(trimmedBridge)/poll") else { return nil }
+            comps.queryItems = [
+                URLQueryItem(name: "token", value: bridgeToken),
+                URLQueryItem(name: "after", value: lastBridgeNonce),
+                URLQueryItem(name: "timeoutMs", value: "3500"),
+            ]
+            guard let url = comps.url else { return nil }
+            var req = URLRequest(url: url, timeoutInterval: 6.0)
+            req.httpMethod = "GET"
+            let sem = DispatchSemaphore(value: 0)
+            var resultData: Data?
+            var statusCode = 0
+            URLSession.shared.dataTask(with: req) { data, resp, _ in
+                statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                resultData = data
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 6.5)
+            guard statusCode == 200,
+                  let data = resultData,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let nonce = obj["nonce"] as? String,
+                  let cmds = obj["commands"] as? [String] else {
+                return nil
+            }
+            return (nonce, cmds)
+        }
+
         func writeAck(nonce: String, status: String, startedMs: Int64, commands: [String]) {
             let finishedMs = nowEpochMs()
             let payload: [String: Any] = [
@@ -69,6 +118,7 @@ final class InteractiveDeviceDriverTests: XCTestCase {
             ]
             if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
                 try? data.write(to: ackURL, options: .atomic)
+                postBridgeAck(data)
             }
         }
 
@@ -80,21 +130,7 @@ final class InteractiveDeviceDriverTests: XCTestCase {
             return target.coordinate(withNormalizedOffset: CGVector(dx: nx, dy: ny))
         }
 
-        print("DEVICE_QA_DRIVER_READY file=\(cmdFileName) ack=\(ackFileName) bundle=\(activeBundleId) ref=\(Int(refWidth))x\(Int(refHeight))")
-        fflush(stdout)
-
-        while Date() < deadline {
-            Thread.sleep(forTimeInterval: pollSec)
-            guard let msg = try? String(contentsOf: cmdURL, encoding: .utf8),
-                  msg != lastPayload,
-                  msg.hasSuffix("\n") else {
-                continue
-            }
-            lastPayload = msg
-
-            let lines = msg.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-            guard let nonce = lines.first else { continue }
-            let rawCommands = Array(lines.dropFirst())
+        func executeBatch(nonce: String, rawCommands: [String]) -> Bool {
             let startedMs = nowEpochMs()
             var status = "ok"
 
@@ -108,7 +144,7 @@ final class InteractiveDeviceDriverTests: XCTestCase {
                     writeAck(nonce: nonce, status: "stopped", startedMs: startedMs, commands: rawCommands)
                     print("DEVICE_QA_STOP \(nonce)")
                     fflush(stdout)
-                    return
+                    return true
 
                 case "bundle":
                     if parts.count >= 2 {
@@ -234,6 +270,34 @@ final class InteractiveDeviceDriverTests: XCTestCase {
             writeAck(nonce: nonce, status: status, startedMs: startedMs, commands: rawCommands)
             print("DEVICE_QA_DONE \(nonce) status=\(status)")
             fflush(stdout)
+            return false
+        }
+
+        let mode = useBridge ? "http_bridge" : "file_poll"
+        print("DEVICE_QA_DRIVER_READY mode=\(mode) file=\(cmdFileName) ack=\(ackFileName) bundle=\(activeBundleId) ref=\(Int(refWidth))x\(Int(refHeight))")
+        fflush(stdout)
+
+        while Date() < deadline {
+            if useBridge {
+                if let (nonce, cmds) = pollBridgeBatch() {
+                    lastBridgeNonce = nonce
+                    if executeBatch(nonce: nonce, rawCommands: cmds) { return }
+                } else {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                continue
+            }
+
+            Thread.sleep(forTimeInterval: pollSec)
+            guard let msg = try? String(contentsOf: cmdURL, encoding: .utf8),
+                  msg != lastPayload,
+                  msg.hasSuffix("\n") else {
+                continue
+            }
+            lastPayload = msg
+            let lines = msg.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            guard let nonce = lines.first else { continue }
+            if executeBatch(nonce: nonce, rawCommands: Array(lines.dropFirst())) { return }
         }
     }
 }

@@ -1,7 +1,10 @@
 import AVFoundation
+import CoreImage
 import CoreMedia
 import CoreMediaIO
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 // Compile on macOS:
 //   swiftc -O record_iphone.swift -o record_iphone
@@ -9,11 +12,16 @@ import Foundation
 // List connected CoreMediaIO iOS capture devices:
 //   ./record_iphone --list
 //
-// Record 60fps H.264 MP4 from a USB-connected iPhone:
+// Capture an instant single frame (~0.8s, zero Python/pymobiledevice3 deps):
+//   ./record_iphone --snapshot frame.jpg [--name MyPhone | --device-id <uniqueID>]
+//
+// Record 60fps H.264 MP4 from a USB-connected iPhone (timer starts on first frame):
 //   ./record_iphone --output demo.mp4 --seconds 45 [--name MyPhone | --device-id <uniqueID>]
 
 var outputPath = ""
+var snapshotPath = ""
 var durationSec: Double = 60
+var firstFrameTimeoutSec: Double = 8.0
 var matchName = ""
 var deviceID = ""
 var bitrate = 3_500_000
@@ -27,8 +35,12 @@ while i < args.count {
         listOnly = true
     case "--output", "-o":
         if i + 1 < args.count { outputPath = args[i + 1]; i += 1 }
+    case "--snapshot":
+        if i + 1 < args.count { snapshotPath = args[i + 1]; i += 1 }
     case "--seconds", "-s":
-        if i + 1 < args.count, let v = Double(args[i + 1]) { durationSec = max(1, v); i += 1 }
+        if i + 1 < args.count, let v = Double(args[i + 1]) { durationSec = max(0.5, v); i += 1 }
+    case "--first-frame-timeout":
+        if i + 1 < args.count, let v = Double(args[i + 1]) { firstFrameTimeoutSec = max(1.0, v); i += 1 }
     case "--name", "-n":
         if i + 1 < args.count { matchName = args[i + 1]; i += 1 }
     case "--device-id", "-d":
@@ -36,7 +48,7 @@ while i < args.count {
     case "--bitrate", "-b":
         if i + 1 < args.count, let v = Int(args[i + 1]) { bitrate = max(500_000, v); i += 1 }
     case "--help", "-h":
-        fputs("Usage: record_iphone [--list] --output <file.mp4> [--seconds N] [--name substr] [--device-id id] [--bitrate bps]\n", stderr)
+        fputs("Usage: record_iphone [--list] [--snapshot <out.png|jpg>] [--output <file.mp4>] [--seconds N] [--first-frame-timeout N] [--name substr] [--device-id id] [--bitrate bps]\n", stderr)
         exit(0)
     default:
         break
@@ -81,8 +93,8 @@ if listOnly {
     exit(0)
 }
 
-guard !outputPath.isEmpty else {
-    fputs("Usage: record_iphone [--list] --output <file.mp4> [--seconds N] [--name substr] [--device-id id] [--bitrate bps]\n", stderr)
+guard !outputPath.isEmpty || !snapshotPath.isEmpty else {
+    fputs("Error: provide --output <file.mp4> or --snapshot <out.png|jpg>.\n", stderr)
     exit(2)
 }
 
@@ -108,23 +120,56 @@ guard let device = foundDevice else {
 print("Using capture device: \(device.localizedName) (\(device.uniqueID))")
 fflush(stdout)
 
-let outURL = URL(fileURLWithPath: outputPath)
+let isSnapshot = !snapshotPath.isEmpty
+let targetPath = isSnapshot ? snapshotPath : outputPath
+let outURL = URL(fileURLWithPath: targetPath)
 try? FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 try? FileManager.default.removeItem(at: outURL)
 
-final class VideoRecorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+final class FrameCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let outURL: URL
     let bitrate: Int
+    let isSnapshot: Bool
     var writer: AVAssetWriter?
     var writerInput: AVAssetWriterInput?
     var started = false
     var finished = false
+    var snapshotSaved = false
     var frameCount = 0
+    var firstFrameDate: Date?
+    let ciContext = CIContext(options: nil)
     let lock = NSLock()
 
-    init(outURL: URL, bitrate: Int) {
+    init(outURL: URL, bitrate: Int, isSnapshot: Bool) {
         self.outURL = outURL
         self.bitrate = bitrate
+        self.isSnapshot = isSnapshot
+    }
+
+    private func writeSnapshot(sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return false }
+        let ciImage = CIImage(cvPixelBuffer: pb)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return false }
+        let ext = outURL.pathExtension.lowercased()
+        let utType: UTType = (ext == "jpg" || ext == "jpeg") ? .jpeg : .png
+        guard let dest = CGImageDestinationCreateWithURL(outURL as CFURL, utType.identifier as CFString, 1, nil) else {
+            return false
+        }
+        let opts: CFDictionary? = (utType == .jpeg) ? ([kCGImageDestinationLossyCompressionQuality: 0.84] as CFDictionary) : nil
+        CGImageDestinationAddImage(dest, cgImage, opts)
+        return CGImageDestinationFinalize(dest)
+    }
+
+    func hasFirstFrame() -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return firstFrameDate
+    }
+
+    func isDone() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -132,6 +177,18 @@ final class VideoRecorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         lock.lock()
         defer { lock.unlock() }
         if finished { return }
+
+        if isSnapshot {
+            if writeSnapshot(sampleBuffer: sampleBuffer) {
+                firstFrameDate = Date()
+                frameCount = 1
+                snapshotSaved = true
+                finished = true
+                print("Snapshot saved -> \(outURL.path)")
+                fflush(stdout)
+            }
+            return
+        }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         if !started {
@@ -160,6 +217,7 @@ final class VideoRecorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 writer = aw
                 writerInput = input
                 started = true
+                firstFrameDate = Date()
                 print("Recording started \(w)x\(h) -> \(outURL.path)")
                 fflush(stdout)
             } catch {
@@ -176,6 +234,12 @@ final class VideoRecorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     func finish(completion: @escaping () -> Void) {
         lock.lock()
+        if isSnapshot || writer == nil {
+            finished = true
+            lock.unlock()
+            completion()
+            return
+        }
         if finished {
             lock.unlock()
             completion()
@@ -215,8 +279,8 @@ videoOutput.videoSettings = [
 ]
 videoOutput.alwaysDiscardsLateVideoFrames = true
 let sampleQueue = DispatchQueue(label: "dev.iosqa.iphone.capture")
-let recorder = VideoRecorder(outURL: outURL, bitrate: bitrate)
-videoOutput.setSampleBufferDelegate(recorder, queue: sampleQueue)
+let capturer = FrameCapturer(outURL: outURL, bitrate: bitrate, isSnapshot: isSnapshot)
+videoOutput.setSampleBufferDelegate(capturer, queue: sampleQueue)
 
 guard session.canAddOutput(videoOutput) else {
     fputs("Error: cannot add video output\n", stderr)
@@ -227,30 +291,44 @@ session.commitConfiguration()
 session.startRunning()
 
 var stopRequested = false
-func requestStop() {
-    stopRequested = true
-}
 signal(SIGINT, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
 let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-sigInt.setEventHandler { requestStop() }
+sigInt.setEventHandler { stopRequested = true }
 sigInt.resume()
 let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-sigTerm.setEventHandler { requestStop() }
+sigTerm.setEventHandler { stopRequested = true }
 sigTerm.resume()
 
-let end = Date().addingTimeInterval(durationSec)
-while !stopRequested && Date() < end {
-    RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+// Wait for the first frame before starting the recording countdown (prevents 0-frame failures).
+let waitFirstDeadline = Date().addingTimeInterval(firstFrameTimeoutSec)
+var recordDeadline: Date? = nil
+while !stopRequested && !capturer.isDone() {
+    if let first = capturer.hasFirstFrame() {
+        if isSnapshot { break }
+        if recordDeadline == nil {
+            recordDeadline = first.addingTimeInterval(durationSec)
+        }
+        if let end = recordDeadline, Date() >= end { break }
+    } else if Date() >= waitFirstDeadline {
+        fputs("Error: timed out waiting for first frame after \(firstFrameTimeoutSec)s\n", stderr)
+        break
+    }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
 }
 
 session.stopRunning()
 let doneSem = DispatchSemaphore(value: 0)
-recorder.finish { doneSem.signal() }
+capturer.finish { doneSem.signal() }
 _ = doneSem.wait(timeout: .now() + 15.0)
 
-let attrs = (try? FileManager.default.attributesOfItem(atPath: outputPath)) ?? [:]
+let attrs = (try? FileManager.default.attributesOfItem(atPath: targetPath)) ?? [:]
 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-print("Saved \(size) bytes, \(recorder.frameCount) frames -> \(outputPath)")
+if isSnapshot {
+    print("Saved snapshot \(size) bytes -> \(targetPath)")
+    fflush(stdout)
+    exit(capturer.snapshotSaved && size > 0 ? 0 : 1)
+}
+print("Saved \(size) bytes, \(capturer.frameCount) frames -> \(targetPath)")
 fflush(stdout)
-exit(size > 0 && recorder.frameCount > 0 ? 0 : 1)
+exit(size > 0 && capturer.frameCount > 0 ? 0 : 1)

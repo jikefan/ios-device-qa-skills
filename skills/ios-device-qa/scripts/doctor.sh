@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Single-command environment check & warm-cache bootstrapper (replaces 10-15 discovery turns).
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CACHE_ROOT="${IOS_QA_CACHE_DIR:-$HOME/.cache/ios-device-qa}"
+TARGET_BUNDLE=""
+BUILD_MISSING=0
+NO_COMPILE=0
+
+usage() {
+  cat <<'EOF'
+Usage: doctor.sh [options]
+
+Options:
+  --target-bundle <id>  Optional app bundle ID to check/build driver cache for
+  --cache-dir <dir>     Cache directory (default: ~/.cache/ios-device-qa)
+  --build-missing       If iOS driver cache is missing and --target-bundle is set, run setup_driver.sh
+  --no-compile          Do not compile record_iphone binary if missing
+  --json                Output JSON summary (default)
+  -h, --help            Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target-bundle) TARGET_BUNDLE="${2:?missing value for --target-bundle}"; shift 2 ;;
+    --cache-dir) CACHE_ROOT="${2:?missing value for --cache-dir}"; shift 2 ;;
+    --build-missing) BUILD_MISSING=1; shift ;;
+    --no-compile) NO_COMPILE=1; shift ;;
+    --json) shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+BIN_DIR="$CACHE_ROOT/bin"
+DRIVER_DIR="$CACHE_ROOT/driver"
+RECORDER_BIN="$BIN_DIR/record_iphone"
+ENV_FILE="$DRIVER_DIR/.env.device"
+OS_NAME="$(uname -s)"
+
+if [[ "$OS_NAME" == "Darwin" && "$NO_COMPILE" -eq 0 && -x "$(command -v swiftc || true)" ]]; then
+  mkdir -p "$BIN_DIR"
+  if [[ ! -x "$RECORDER_BIN" || "$SCRIPT_DIR/record_iphone.swift" -nt "$RECORDER_BIN" ]]; then
+    swiftc -O "$SCRIPT_DIR/record_iphone.swift" -o "$RECORDER_BIN" >/dev/null 2>&1 || true
+  fi
+fi
+
+if [[ "$BUILD_MISSING" -eq 1 && -n "$TARGET_BUNDLE" && "$OS_NAME" == "Darwin" ]]; then
+  if [[ ! -f "$ENV_FILE" ]]; then
+    IOS_QA_CACHE_DIR="$CACHE_ROOT" bash "$SCRIPT_DIR/setup_driver.sh" --target-bundle "$TARGET_BUNDLE" --work-dir "$DRIVER_DIR" >&2 || true
+  fi
+fi
+
+python3 - "$OS_NAME" "$CACHE_ROOT" "$RECORDER_BIN" "$ENV_FILE" "$TARGET_BUNDLE" <<'PY'
+import json, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+os_name, cache_root, recorder_bin, env_file, target_bundle = sys.argv[1:6]
+
+def has_cmd(name):
+    return shutil.which(name) is not None
+
+def has_py(mod):
+    try:
+        __import__(mod)
+        return True
+    except Exception:
+        return False
+
+devices = []
+team_id = ""
+capture_devices = []
+if os_name == "Darwin" and has_cmd("xcrun"):
+    try:
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+            tmp_path = tf.name
+        subprocess.run(["xcrun", "devicectl", "list", "devices", "--json-output", tmp_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        data = json.loads(Path(tmp_path).read_text(encoding="utf-8"))
+        Path(tmp_path).unlink(missing_ok=True)
+        for d in data.get("result", {}).get("devices", []):
+            hw = d.get("hardwareProperties", {})
+            cp = d.get("connectionProperties", {})
+            if hw.get("platform") == "iOS" and cp.get("pairingState") == "paired":
+                devices.append({
+                    "name": d.get("deviceProperties", {}).get("name", ""),
+                    "identifier": d.get("identifier", ""),
+                    "udid": hw.get("udid", ""),
+                    "model": hw.get("marketingName", ""),
+                    "tunnelState": cp.get("tunnelState", ""),
+                })
+    except Exception:
+        pass
+
+    try:
+        out = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], text=True, stderr=subprocess.DEVNULL)
+        m = re.search(r"\(([A-Z0-9]{10})\)\"", out)
+        if m:
+            team_id = m.group(1)
+    except Exception:
+        pass
+
+    if Path(recorder_bin).is_file() and os.access(recorder_bin, os.X_OK):
+        try:
+            out = subprocess.check_output([recorder_bin, "--list"], text=True, stderr=subprocess.DEVNULL, timeout=8)
+            for line in out.splitlines():
+                if "\t" in line:
+                    capture_devices.append(line.split("\t")[0])
+        except Exception:
+            pass
+
+driver_ready = Path(env_file).is_file()
+report = {
+    "os": os_name,
+    "cache_dir": cache_root,
+    "tools": {
+        "python3": True,
+        "pyyaml": has_py("yaml"),
+        "pillow": has_py("PIL"),
+        "pymobiledevice3": has_py("pymobiledevice3"),
+        "node": has_cmd("node"),
+        "swiftc": has_cmd("swiftc"),
+        "xcrun": has_cmd("xcrun"),
+        "adb": has_cmd("adb"),
+    },
+    "ios": {
+        "team_id_detected": bool(team_id),
+        "paired_devices": devices,
+        "capture_devices": capture_devices,
+        "recorder_bin": recorder_bin if Path(recorder_bin).is_file() else None,
+        "env_file": env_file if driver_ready else None,
+        "driver_cached": driver_ready,
+    },
+    "target_bundle": target_bundle or None,
+}
+print(json.dumps(report, indent=2, ensure_ascii=False))
+PY
