@@ -26,7 +26,7 @@ node skills/ios-device-qa/scripts/driver_bridge.mjs \
   --port 4189 --state-file ~/.cache/ios-device-qa/bridge.json --print-token-json
 ```
 
-Pass `--bridge-url http://<LAN_IP>:4189 --bridge-token <tok>` to `setup_driver.sh`, then export `DRIVER_BRIDGE_URL=http://127.0.0.1:4189`. `act.sh` automatically switches to the HTTP bridge (<100ms round-trip, zero `devicectl` contention).
+Pass `--bridge-url http://<LAN_IP>:4189 --bridge-token <tok>` to `setup_driver.sh`. It bakes the LAN URL into `patched.xctestrun` for the iPhone (supported via `NSAllowsLocalNetworking` in both embedded `Info.plist` files) and splits `.env.device` into `DRIVER_BRIDGE_LAN_URL` (phone) and `DRIVER_BRIDGE_URL=http://127.0.0.1:4189` (Mac `act.sh`). `act.sh` also auto-normalizes non-loopback `--bridge` hosts to `127.0.0.1` unless `--bridge-remote` is passed.
 
 Start the persistent runner with auto-restart enabled:
 

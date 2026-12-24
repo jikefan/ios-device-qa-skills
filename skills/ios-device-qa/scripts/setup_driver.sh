@@ -96,6 +96,35 @@ command -v xcrun >/dev/null 2>&1 || {
 }
 
 if [[ -z "$TEAM_ID" ]]; then
+  TEAM_ID="$(python3 - <<'PY'
+import datetime, glob, os, plistlib
+paths = glob.glob(os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles/*.mobileprovision")) + \
+        glob.glob(os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles/*.mobileprovision"))
+paths.sort(key=os.path.getmtime, reverse=True)
+now = datetime.datetime.now(datetime.timezone.utc)
+for p in paths:
+    try:
+        raw = open(p, "rb").read()
+        s, e = raw.find(b"<?xml"), raw.find(b"</plist>")
+        if s == -1 or e == -1:
+            continue
+        d = plistlib.loads(raw[s:e+8])
+        exp = d.get("ExpirationDate")
+        if exp is not None:
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=datetime.timezone.utc)
+            if exp < now:
+                continue
+        tids = d.get("TeamIdentifier") or []
+        if tids and len(tids[0]) == 10:
+            print(tids[0])
+            raise SystemExit(0)
+    except Exception:
+        continue
+PY
+)"
+fi
+if [[ -z "$TEAM_ID" ]]; then
   TEAM_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*(\([A-Z0-9]\{10\}\))".*/\1/p' | head -n 1 || true)"
 fi
 if [[ -z "$TEAM_ID" ]]; then
@@ -107,20 +136,30 @@ if [[ -z "$DEVICE_ID_VAL" || -z "$UDID_VAL" ]]; then
   tmp_json="$(mktemp -t devicectl_list.XXXXXX)"
   trap 'rm -f "$tmp_json"' EXIT
   xcrun devicectl list devices --json-output "$tmp_json" >/dev/null
-  read -r detected_id detected_udid < <(python3 - "$tmp_json" <<'PY'
+  detected_pair="$(python3 - "$tmp_json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 devices = data.get("result", {}).get("devices", [])
+candidates = []
 for d in devices:
     hw = d.get("hardwareProperties", {})
     cp = d.get("connectionProperties", {})
     if hw.get("platform") == "iOS" and cp.get("pairingState") == "paired":
-        if cp.get("tunnelState") in {"connected", "available"}:
+        state = cp.get("tunnelState") or ""
+        if state in {"connected", "available"}:
             print(d.get("identifier", ""), hw.get("udid", ""))
             raise SystemExit(0)
-print("", "")
+        if state == "disconnected":
+            candidates.append((d.get("identifier", ""), hw.get("udid", "")))
+if candidates:
+    print(candidates[0][0], candidates[0][1])
+else:
+    print("", "")
 PY
-)
+)"
+  detected_id=""
+  detected_udid=""
+  read -r detected_id detected_udid <<< "$detected_pair"
   [[ -z "$DEVICE_ID_VAL" ]] && DEVICE_ID_VAL="$detected_id"
   [[ -z "$UDID_VAL" ]] && UDID_VAL="$detected_udid"
 fi
@@ -200,7 +239,15 @@ export TEST_ID="DeviceQADriverUITests/InteractiveDeviceDriverTests/testInteracti
 export RECORD_IPHONE_BIN="$RECORDER_BIN"
 EOF
 if [[ -n "$BRIDGE_URL" ]]; then
-  echo "export DRIVER_BRIDGE_URL=\"$BRIDGE_URL\"" >> "$WORK_DIR/.env.device"
+  bridge_port="$(python3 - "$BRIDGE_URL" <<'PY'
+import sys
+from urllib.parse import urlparse
+u = urlparse(sys.argv[1])
+print(u.port or (443 if u.scheme == "https" else 80))
+PY
+)"
+  echo "export DRIVER_BRIDGE_LAN_URL=\"$BRIDGE_URL\"" >> "$WORK_DIR/.env.device"
+  echo "export DRIVER_BRIDGE_URL=\"http://127.0.0.1:${bridge_port}\"" >> "$WORK_DIR/.env.device"
 fi
 
 echo "Driver ready! Source environment with: source $WORK_DIR/.env.device"

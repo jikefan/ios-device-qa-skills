@@ -47,6 +47,10 @@ class DeviceQaToolsTests(unittest.TestCase):
         self.assertIn("DeviceQADriverHost", text)
         self.assertIn("DeviceQADriverUITests", text)
         self.assertIn("InteractiveDeviceDriverTests.swift", text)
+        for plist_rel in ("driver-template/HostApp/Info.plist", "driver-template/UITests/Info.plist"):
+            plist_data = plistlib.loads((SCRIPTS / plist_rel).read_bytes())
+            ats = plist_data.get("NSAppTransportSecurity", {})
+            self.assertTrue(ats.get("NSAllowsLocalNetworking"), f"Missing NSAllowsLocalNetworking in {plist_rel}")
 
     def test_patch_xctestrun_v1(self):
         v1 = {
@@ -128,7 +132,7 @@ class DeviceQaToolsTests(unittest.TestCase):
             bridge_res = subprocess.run(
                 [
                     "bash", str(SCRIPTS / "act.sh"),
-                    "--bridge", "http://127.0.0.1:4189",
+                    "--bridge", "http://10.1.2.3:4189",
                     "--wait", "--timeline", str(tl), "--dry-run",
                     "tapn 0.5 0.5", "type hello",
                 ],
@@ -232,16 +236,18 @@ class DeviceQaToolsTests(unittest.TestCase):
             self.assertIn("NOT REQUIRED", setup_res.stdout)
             self.assertIn("DeviceQADriver.xcodeproj", setup_res.stdout)
 
+            env_with_coredevice = dict(os.environ, DEVICE_ID="COREDEVICE-UUID-SHOULD-NOT-LEAK")
             rai_res = subprocess.run(
                 [
                     "bash", str(SCRIPTS / "record_and_inspect.sh"),
                     "--id", "demo01", "--out-dir", tmp, "--dry-run", "--", "tapn 0.5 0.5",
                 ],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True, check=True, env=env_with_coredevice,
             )
             plan = json.loads(rai_res.stdout)
             self.assertTrue(plan["dry_run"])
             self.assertEqual(plan["commands"], ["tapn 0.5 0.5"])
+            self.assertNotIn("COREDEVICE-UUID-SHOULD-NOT-LEAK", plan["record_cmd"])
 
     def test_build_montage_smart_mode_collapses_idle_and_stamps_watermark(self):
         with tempfile.TemporaryDirectory() as tmp:

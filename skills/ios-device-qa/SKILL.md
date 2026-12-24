@@ -39,7 +39,8 @@ bash "$S/record_and_inspect.sh" --id case01 --title "Case 01" --seconds 35 --pos
 - **`run_record.sh`**：`--run-id <id> --udid <udid> --xctestrun <path> --test-id <id> --out-dir <dir> --auto-restart --max-restarts 5`
 - **`act.sh`**：`[--platform ios|android] [--bridge <url>] [--wait] [--timeline <jsonl>] [--dry-run] <cmd...>`
   - 指令：`tap x y`｜`tapn nx ny`｜`press x y sec`｜`drag x1 y1 x2 y2 vel`｜`type text`｜`home`｜`openurl url`｜`info`｜`wait sec`｜`activate`｜`terminate`｜`shot name`｜`stop`
-- **`record_iphone`**：`--list`｜`--snapshot out.png`｜`--output out.mp4 --seconds N [--name substr|--device-id id]`（**收到第 1 帧后才开始倒计时**，避免 0-frame 报错）
+- **`record_iphone`**：`--list`｜`--snapshot out.png`｜`--output out.mp4 --seconds N [--name substr|--device-id id]`（**收到第 1 帧后才开始倒计时**；`record_and_inspect.sh` 里 iOS 采集设备 ID 请用 `--capture-id`，避免与 CoreDevice `DEVICE_ID` 混淆）
+- **`driver_bridge.mjs`**：`setup_driver.sh --bridge-url http://<LAN_IP>:4189` 会同时在 `.env.device` 拆分写入 `DRIVER_BRIDGE_LAN_URL`（手机用）和 `DRIVER_BRIDGE_URL=http://127.0.0.1:4189`（Mac `act.sh` 用），并内置 `NSAllowsLocalNetworking=true`，不会再撞 403 或 ATS 拦截。
 - **`screen.py`**：`--out <prefix> [--platform ios|android] [--backend auto|record_iphone|dvt|adb] [--grid] [--ref-width 390] [--ref-height 844]`
 - **`build_montage.py`**：`<video> <out.jpg> --mode smart|fixed --step 0.25 --max-frames 12 --cols 4 [--timeline <jsonl>]`
 - **`analyze_video.py`**：`<video> [--timeline <jsonl>] [--out-json <file>]`

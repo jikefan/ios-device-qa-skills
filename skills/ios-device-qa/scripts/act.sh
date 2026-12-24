@@ -10,7 +10,8 @@ Usage: act.sh [options] <cmd1> [cmd2 ...]
 
 Options:
   --platform <p>        Target platform: ios | android (env: PLATFORM, default: ios)
-  --bridge <url>        Low-latency driver_bridge.mjs local URL (env: DRIVER_BRIDGE_URL)
+  --bridge <url>        Low-latency driver_bridge.mjs URL (env: DRIVER_BRIDGE_URL; auto-maps LAN IP to 127.0.0.1)
+  --bridge-remote       Keep non-loopback host in --bridge URL as-is
   --device <id>         CoreDevice ID (iOS) or adb serial (Android) (env: DEVICE_ID)
   --runner <bundle_id>  UITest runner bundle ID (iOS file mode, env: RUNNER_BUNDLE_ID)
   --cmd-file <name>     Command filename under Documents/ (env: CMD_FILE, default: device_qa_cmd)
@@ -35,6 +36,7 @@ EOF
 
 PLATFORM="${PLATFORM:-ios}"
 BRIDGE_URL="${DRIVER_BRIDGE_URL:-}"
+BRIDGE_REMOTE=0
 DEVICE="${DEVICE_ID:-}"
 RUNNER="${RUNNER_BUNDLE_ID:-}"
 FILE_NAME="${CMD_FILE:-device_qa_cmd}"
@@ -51,6 +53,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --platform) PLATFORM="${2:?missing value for --platform}"; shift 2 ;;
     --bridge) BRIDGE_URL="${2:?missing value for --bridge}"; shift 2 ;;
+    --bridge-remote) BRIDGE_REMOTE=1; shift ;;
     --device) DEVICE="${2:?missing value for --device}"; shift 2 ;;
     --runner) RUNNER="${2:?missing value for --runner}"; shift 2 ;;
     --cmd-file) FILE_NAME="${2:?missing value for --cmd-file}"; shift 2 ;;
@@ -125,7 +128,21 @@ PY
 
 # --- iOS HTTP bridge fast path (zero devicectl contention) ---
 if [[ "$PLATFORM" == "ios" && -n "$BRIDGE_URL" ]]; then
-  norm_bridge="${BRIDGE_URL%/}"
+  if [[ "$BRIDGE_REMOTE" -eq 0 ]]; then
+    norm_bridge="$(python3 - "$BRIDGE_URL" <<'PY'
+import sys
+from urllib.parse import urlparse, urlunparse
+raw = sys.argv[1].rstrip("/")
+u = urlparse(raw)
+if u.hostname and u.hostname not in {"127.0.0.1", "localhost", "::1"}:
+    port = f":{u.port}" if u.port else ""
+    u = u._replace(netloc=f"127.0.0.1{port}")
+print(urlunparse(u).rstrip("/"))
+PY
+)"
+  else
+    norm_bridge="${BRIDGE_URL%/}"
+  fi
   timeout_ms=$(( WAIT_TIMEOUT * 1000 ))
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "TRANSPORT: http_bridge"
