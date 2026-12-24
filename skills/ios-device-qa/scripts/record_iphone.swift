@@ -28,12 +28,25 @@ var durationSec: Double = 60
 var firstFrameTimeoutSec: Double = 8.0
 var matchName = ""
 var deviceID = ""
-var bitrate = 3_500_000
+var bitrate = 1_500_000
+var bitrateExplicit = false
+var maxHeight = 1280
+var hdMode = false
 var listOnly = false
 var daemonMode = false
 var daemonPort: UInt16 = 4191
 var idleTimeoutSec: Double = 1800.0
 var stateFilePath = ""
+
+func computeEncodedSize(srcWidth: Int, srcHeight: Int, maxHeight: Int) -> (Int, Int) {
+    let even: (Int) -> Int = { max(2, ($0 / 2) * 2) }
+    guard maxHeight > 0, srcHeight > maxHeight, srcWidth > 0, srcHeight > 0 else {
+        return (even(srcWidth), even(srcHeight))
+    }
+    let scale = Double(maxHeight) / Double(srcHeight)
+    let scaledW = Int((Double(srcWidth) * scale).rounded())
+    return (even(scaledW), even(maxHeight))
+}
 
 let args = Array(CommandLine.arguments.dropFirst())
 var i = 0
@@ -62,14 +75,25 @@ while i < args.count {
     case "--device-id", "-d":
         if i + 1 < args.count { deviceID = args[i + 1]; i += 1 }
     case "--bitrate", "-b":
-        if i + 1 < args.count, let v = Int(args[i + 1]) { bitrate = max(500_000, v); i += 1 }
+        if i + 1 < args.count, let v = Int(args[i + 1]) { bitrate = max(500_000, v); bitrateExplicit = true; i += 1 }
+    case "--max-height":
+        if i + 1 < args.count, let v = Int(args[i + 1]) { maxHeight = max(0, v); i += 1 }
+    case "--hd":
+        hdMode = true
     case "--help", "-h":
-        fputs("Usage: record_iphone [--list] [--snapshot <out.png|jpg>] [--output <file.mp4>] [--seconds N] [--first-frame-timeout N] [--name substr] [--device-id id] [--bitrate bps] [--daemon] [--port N] [--idle-timeout N] [--state-file path]\n", stderr)
+        fputs("Usage: record_iphone [--list] [--snapshot <out.png|jpg>] [--output <file.mp4>] [--seconds N] [--first-frame-timeout N] [--name substr] [--device-id id] [--bitrate bps] [--max-height N] [--hd] [--daemon] [--port N] [--idle-timeout N] [--state-file path]\n", stderr)
         exit(0)
     default:
         break
     }
     i += 1
+}
+
+if hdMode {
+    maxHeight = 0
+    if !bitrateExplicit {
+        bitrate = 3_500_000
+    }
 }
 
 signal(SIGPIPE, SIG_IGN)
@@ -358,15 +382,34 @@ final class DaemonCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         return (ProcessInfo.processInfo.systemUptime - recordStartMonotonic) >= recordMaxSeconds
     }
 
-    func encodeSnapshot(format: String, quality: Double) -> (data: Data, width: Int, height: Int, contentType: String)? {
+    func encodeSnapshot(format: String, quality: Double, maxHeight: Int = 0) -> (data: Data, width: Int, height: Int, contentType: String)? {
         lock.lock()
         let pb = latestPixelBuffer
-        let w = frameWidth
-        let h = frameHeight
+        let srcW = frameWidth
+        let srcH = frameHeight
         lock.unlock()
         guard let pb = pb else { return nil }
 
-        let ciImage = CIImage(cvPixelBuffer: pb)
+        var ciImage = CIImage(cvPixelBuffer: pb)
+        var outW = srcW
+        var outH = srcH
+        if maxHeight > 0 && srcH > maxHeight && srcW > 0 {
+            let scale = Double(maxHeight) / Double(srcH)
+            if let filter = CIFilter(name: "CILanczosScaleTransform") {
+                filter.setValue(ciImage, forKey: kCIInputImageKey)
+                filter.setValue(scale, forKey: kCIInputScaleKey)
+                filter.setValue(1.0, forKey: kCIInputAspectRatioKey)
+                if let scaled = filter.outputImage {
+                    ciImage = scaled
+                } else {
+                    ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                }
+            } else {
+                ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+            outW = Int(ciImage.extent.width.rounded())
+            outH = Int(ciImage.extent.height.rounded())
+        }
         guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return nil }
         let usePng = format.lowercased() == "png"
         let utType: UTType = usePng ? .png : .jpeg
@@ -378,10 +421,10 @@ final class DaemonCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let opts: CFDictionary? = usePng ? nil : ([kCGImageDestinationLossyCompressionQuality: clampedQ] as CFDictionary)
         CGImageDestinationAddImage(dest, cgImage, opts)
         guard CGImageDestinationFinalize(dest) else { return nil }
-        return (mutableData as Data, w, h, usePng ? "image/png" : "image/jpeg")
+        return (mutableData as Data, outW, outH, usePng ? "image/png" : "image/jpeg")
     }
 
-    func startRecording(outPath: String, maxSeconds: Double, bitrate: Int) -> (Int, [String: Any]) {
+    func startRecording(outPath: String, maxSeconds: Double, bitrate: Int, maxHeight: Int = 1280) -> (Int, [String: Any]) {
         lock.lock()
         if recording {
             let resp: [String: Any] = ["ok": false, "error": "already_recording", "current_output": currentOutputPath]
@@ -392,8 +435,9 @@ final class DaemonCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             lock.unlock()
             return (503, ["ok": false, "error": "not_ready"])
         }
-        let w = frameWidth > 0 ? frameWidth : CVPixelBufferGetWidth(cachedPb)
-        let h = frameHeight > 0 ? frameHeight : CVPixelBufferGetHeight(cachedPb)
+        let srcW = frameWidth > 0 ? frameWidth : CVPixelBufferGetWidth(cachedPb)
+        let srcH = frameHeight > 0 ? frameHeight : CVPixelBufferGetHeight(cachedPb)
+        let (w, h) = computeEncodedSize(srcWidth: srcW, srcHeight: srcH, maxHeight: maxHeight)
         let outURL = URL(fileURLWithPath: outPath)
         try? FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? FileManager.default.removeItem(at: outURL)
@@ -402,10 +446,12 @@ final class DaemonCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let effBitrate = max(500_000, bitrate)
         do {
             let aw = try AVAssetWriter(outputURL: outURL, fileType: fileType)
+            aw.shouldOptimizeForNetworkUse = true
             let settings: [String: Any] = [
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: w,
                 AVVideoHeightKey: h,
+                AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
                 AVVideoCompressionPropertiesKey: [
                     AVVideoAverageBitRateKey: effBitrate,
                     AVVideoMaxKeyFrameIntervalKey: 30,
@@ -794,7 +840,8 @@ func runDaemon(device: AVCaptureDevice) -> Never {
                     let t0 = ProcessInfo.processInfo.systemUptime
                     let fmt = query["format"] ?? "jpg"
                     let qVal = Double(query["quality"] ?? "0.84") ?? 0.84
-                    guard let snap = capturer.encodeSnapshot(format: fmt, quality: qVal) else {
+                    let reqMaxH = max(0, Int(query["max_height"] ?? "0") ?? 0)
+                    guard let snap = capturer.encodeSnapshot(format: fmt, quality: qVal, maxHeight: reqMaxH) else {
                         sendHttpResponse(fd: clientFd, status: 503, contentType: "application/json; charset=utf-8", body: jsonBytes(["ok": false, "error": "not_ready"]))
                         return
                     }
@@ -829,8 +876,11 @@ func runDaemon(device: AVCaptureDevice) -> Never {
                         return
                     }
                     let maxSec = (obj["seconds"] as? Double) ?? (obj["seconds"] as? Int).map(Double.init) ?? 0.0
-                    let reqBitrate = (obj["bitrate"] as? Int) ?? (obj["bitrate"] as? Double).map(Int.init) ?? bitrate
-                    let (code, respObj) = capturer.startRecording(outPath: outPath, maxSeconds: maxSec, bitrate: reqBitrate)
+                    let reqHd = (obj["hd"] as? Bool) ?? false
+                    let reqMaxH = reqHd ? 0 : ((obj["max_height"] as? Int) ?? (obj["max_height"] as? Double).map(Int.init) ?? maxHeight)
+                    let explicitBitrate = (obj["bitrate"] as? Int) ?? (obj["bitrate"] as? Double).map(Int.init)
+                    let reqBitrate = explicitBitrate ?? (reqHd ? max(bitrate, 3_500_000) : bitrate)
+                    let (code, respObj) = capturer.startRecording(outPath: outPath, maxSeconds: maxSec, bitrate: reqBitrate, maxHeight: reqMaxH)
                     sendHttpResponse(fd: clientFd, status: code, contentType: "application/json; charset=utf-8", body: jsonBytes(respObj))
                     return
                 }
@@ -950,15 +1000,18 @@ final class FrameCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         if !started {
             guard let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
             let dims = CMVideoFormatDescriptionGetDimensions(fmt)
-            let w = Int(dims.width)
-            let h = Int(dims.height)
+            let srcW = Int(dims.width)
+            let srcH = Int(dims.height)
+            let (w, h) = computeEncodedSize(srcWidth: srcW, srcHeight: srcH, maxHeight: maxHeight)
             let fileType: AVFileType = outURL.pathExtension.lowercased() == "mov" ? .mov : .mp4
             do {
                 let aw = try AVAssetWriter(outputURL: outURL, fileType: fileType)
+                aw.shouldOptimizeForNetworkUse = true
                 let settings: [String: Any] = [
                     AVVideoCodecKey: AVVideoCodecType.h264,
                     AVVideoWidthKey: w,
                     AVVideoHeightKey: h,
+                    AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
                     AVVideoCompressionPropertiesKey: [
                         AVVideoAverageBitRateKey: bitrate,
                         AVVideoMaxKeyFrameIntervalKey: 30,

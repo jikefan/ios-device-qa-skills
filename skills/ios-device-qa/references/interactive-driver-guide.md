@@ -1,6 +1,6 @@
-# Interactive Device Driver Setup Guide (iOS & Android, v1.2)
+# Interactive Device Driver Setup Guide (iOS & Android, v1.3)
 
-This guide covers zero-`xcodegen` driver bootstrapping, the hot-stream CoreMediaIO capture daemon (`capture_daemon.sh`), USB-first `usbmuxd` control forwarding with automatic Wi-Fi fallback (`driver_bridge.mjs`), and Android `adb` parity.
+This guide covers zero-`xcodegen` driver bootstrapping, the hot-stream CoreMediaIO capture daemon (`capture_daemon.sh`) with compact 720p FastStart MP4s and GPU-scaled snapshots, pre-compiled hardware-scaled frame extraction (`extract_frames.swift`), USB-first `usbmuxd` control forwarding with automatic Wi-Fi fallback (`driver_bridge.mjs`), and Android `adb` parity.
 
 ## 1. Zero-`xcodegen` iOS Setup & Persistent Cache (`setup_driver.sh`)
 
@@ -61,15 +61,15 @@ When `DRIVER_BRIDGE_URL` is omitted, the runner seamlessly falls back to `Docume
 | `shot` | `<name>` | Attach screenshot (`keepAlways`, iOS) |
 | `stop` | — | Exit loop cleanly & finalize `.xcresult` |
 
-## 4. Hot-Stream Capture Daemon (`capture_daemon.sh`) & Single-Turn Pipeline
+## 4. Hot-Stream Capture Daemon (`capture_daemon.sh`), FastStart MP4 & Parallel Extraction
 
-- **Start once per session**: `bash skills/ios-device-qa/scripts/capture_daemon.sh start` keeps CoreMediaIO warm in memory on `127.0.0.1:4191` (`/health`, `/snapshot`, `/record/start`, `/record/stop`, `/shutdown`; auto-exits after 30 min idle).
-- **Sub-80ms Probe**: `screen.py --out ./probes/p1 --grid` automatically hits the running daemon first (<80ms, no USB cold start), falling back to one-shot `record_iphone --snapshot` (~0.8s) and then DVT.
-- **0ms cold-start recording**: `record_and_inspect.sh` and `run_scenario.py` automatically use `/record/start` + `/record/stop` when the daemon is live, falling back seamlessly to one-shot `record_iphone`:
+- **Start once per session**: `bash skills/ios-device-qa/scripts/capture_daemon.sh start` keeps CoreMediaIO warm in memory on `127.0.0.1:4191` (`/health`, `/snapshot?max_height=640`, `/record/start`, `/record/stop`, `/shutdown`; auto-exits after 30 min idle). The daemon is only used when already running (no silent auto-spawn).
+- **GPU-scaled probe**: `screen.py --out ./probes/p1 --grid` automatically passes `?max_height=640` to the running daemon (pass `--full-res` for native resolution), falling back to one-shot `record_iphone --snapshot` and then DVT.
+- **Compact 720p FastStart MP4**: Both `capture_daemon.sh` and one-shot `record_iphone` default to `--max-height 1280` (e.g. `592×1280`) at `1.5 Mbps` with `shouldOptimizeForNetworkUse = true` (`moov` atom at file head for instant browser/Feishu playback and ~65% smaller uploads). Pass `--hd` to record native resolution at `3.5 Mbps`.
+- **Pre-compiled hardware-scaled extraction (parallel)**: `build_montage.py` and `analyze_video.py` share the cached `extract_frames` binary (built from `extract_frames.swift` using `AVAssetImageGenerator.maximumSize` + JPEG output), and `record_and_inspect.sh` / `run_scenario.py` run both concurrently:
   ```bash
   bash skills/ios-device-qa/scripts/record_and_inspect.sh \
     --id case01 --title "Case 01" --seconds 35 --post-wait 1.5 --out-dir ./qa-out \
     -- "tapn 0.50 0.50" "wait 0.35" "dragn 0.96 0.78 0.96 0.22 1800"
   ```
 - **Shutdown cleanly**: `bash skills/ios-device-qa/scripts/capture_daemon.sh stop`.
-- **First-frame guarantee**: Daemon recordings immediately seed `t=0.0` from the cached hot frame; one-shot `record_iphone` waits for the first captured video frame before starting the `--seconds` countdown.

@@ -229,7 +229,13 @@ def execute_scenario(plan: dict, out_dir: Path) -> dict:
     video_exists = Path(plan["video"]).exists()
     montage_created = False
     mont_cfg = plan["montage_cfg"]
-    if video_exists and mont_cfg.get("enabled", True):
+    ana_cfg = plan["analyze_cfg"]
+    run_montage = video_exists and mont_cfg.get("enabled", True)
+    run_analyze = video_exists and ana_cfg.get("enabled", True)
+    mont_proc: subprocess.Popen | None = None
+    ana_proc: subprocess.Popen | None = None
+
+    if run_montage:
         mcmd = [
             sys.executable,
             str(SCRIPTS_DIR / "build_montage.py"),
@@ -248,13 +254,9 @@ def execute_scenario(plan: dict, out_dir: Path) -> dict:
         ]
         if Path(plan["timeline"]).exists():
             mcmd.extend(["--timeline", plan["timeline"], "--video-start-epoch-ms", str(video_start_epoch_ms)])
-        subprocess.run(mcmd, check=True)
-        montage_created = Path(plan["montage"]).exists()
+        mont_proc = subprocess.Popen(mcmd)
 
-    metrics: dict | None = None
-    assertion_failures: list[str] = []
-    ana_cfg = plan["analyze_cfg"]
-    if video_exists and ana_cfg.get("enabled", True):
+    if run_analyze:
         acmd = [
             sys.executable,
             str(SCRIPTS_DIR / "analyze_video.py"),
@@ -264,7 +266,18 @@ def execute_scenario(plan: dict, out_dir: Path) -> dict:
         ]
         if Path(plan["timeline"]).exists():
             acmd.extend(["--timeline", plan["timeline"], "--video-start-epoch-ms", str(video_start_epoch_ms)])
-        subprocess.run(acmd, check=True)
+        ana_proc = subprocess.Popen(acmd)
+
+    if mont_proc is not None and mont_proc.wait() != 0:
+        raise subprocess.CalledProcessError(mont_proc.returncode, mont_proc.args)
+    if run_montage:
+        montage_created = Path(plan["montage"]).exists()
+
+    metrics: dict | None = None
+    assertion_failures: list[str] = []
+    if ana_proc is not None and ana_proc.wait() != 0:
+        raise subprocess.CalledProcessError(ana_proc.returncode, ana_proc.args)
+    if run_analyze:
         metrics = json.loads(Path(plan["metrics"]).read_text(encoding="utf-8"))
         ok, assertion_failures = _evaluate_assertions(metrics, ana_cfg)
         status = "FAIL" if (error_msg or not ok) else "NEEDS_VISUAL_REVIEW"

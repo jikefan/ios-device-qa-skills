@@ -1,7 +1,7 @@
 {
   "name": "ios-device-qa",
-  "version": "1.2.0",
-  "description": "High-speed real iOS & Android device QA engine with zero-xcodegen persistent XCUITest remote, USB-first usbmuxd bridge with automatic Wi-Fi fallback, hot-stream CoreMediaIO capture daemon (<80ms snapshots, 0ms record start), single-turn record_and_inspect pipeline, smart keyframes, video metrics, LAN chaos proxy, YAML scenarios, and Markdown reports. 面向 AI Agent 的极速双端真机批量验收引擎。",
+  "version": "1.3.0",
+  "description": "High-speed real iOS & Android device QA engine with zero-xcodegen persistent XCUITest remote, USB-first usbmuxd bridge with automatic Wi-Fi fallback, hot-stream CoreMediaIO capture daemon (GPU-scaled snapshots, compact 720p FastStart MP4), pre-compiled hardware-scaled frame extraction, parallel post-processing, smart keyframes, video metrics, LAN chaos proxy, YAML scenarios, and Markdown reports. 面向 AI Agent 的极速双端真机批量验收引擎。",
   "author": {
     "name": "jikefan",
     "url": "https://github.com/jikefan"
@@ -22,8 +22,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "iOS Device QA Skills",
-    "shortDescription": "Hot-stream iOS capture daemon, USB-first remote & video QA",
-    "longDescription": "Bootstrap a cached persistent XCUITest driver with zero xcodegen, control devices over direct USB usbmuxd forwarding with automatic Wi-Fi long-poll fallback (or adb), keep CoreMediaIO hot with capture_daemon.sh for <80ms grid snapshots and 0ms cold-start recording, run single-turn record_and_inspect pipelines, analyze Click-to-First-Paint/Settle latency, inject LAN chaos, and generate Markdown acceptance reports.",
+    "shortDescription": "Fast 720p FastStart iOS QA, hot daemon & USB-first remote",
+    "longDescription": "Bootstrap a cached persistent XCUITest driver with zero xcodegen, control devices over direct USB usbmuxd forwarding with automatic Wi-Fi fallback (or adb), keep CoreMediaIO hot with capture_daemon.sh for GPU-scaled snapshots and compact 720p FastStart MP4s, extract frames with a pre-compiled hardware-scaled Swift helper in parallel, analyze Click-to-First-Paint/Settle latency, inject LAN chaos, and generate Markdown acceptance reports.",
     "developerName": "jikefan",
     "category": "Development",
     "websiteURL": "https://github.com/jikefan/ios-device-qa-skills",

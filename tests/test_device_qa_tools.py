@@ -229,7 +229,9 @@ class DeviceQaToolsTests(unittest.TestCase):
             info = json.loads(doc_res.stdout)
             self.assertIn("tools", info)
             self.assertIn("ios", info)
+            self.assertIn("extractor_bin", info["ios"])
             self.assertFalse(info["ios"]["driver_cached"])
+            self.assertTrue((SCRIPTS / "extract_frames.swift").is_file())
 
             setup_res = subprocess.run(
                 ["bash", str(SCRIPTS / "setup_driver.sh"), "--target-bundle", "com.example.app", "--dry-run"],
@@ -397,7 +399,7 @@ class DeviceQaToolsTests(unittest.TestCase):
         img_buf = io.BytesIO()
         solid.save(img_buf, format="JPEG", quality=85)
         img_bytes = img_buf.getvalue()
-        hits = {"snapshot": 0}
+        hits = {"snapshot": 0, "paths": []}
 
         class DaemonHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -410,6 +412,7 @@ class DeviceQaToolsTests(unittest.TestCase):
                     self.wfile.write(body)
                 elif self.path.startswith("/snapshot"):
                     hits["snapshot"] += 1
+                    hits["paths"].append(self.path)
                     self.send_response(200)
                     self.send_header("Content-Type", "image/jpeg")
                     self.send_header("Content-Length", str(len(img_bytes)))
@@ -428,25 +431,34 @@ class DeviceQaToolsTests(unittest.TestCase):
             threading.Thread(target=daemon.serve_forever, daemon=True).start()
             try:
                 with tempfile.TemporaryDirectory() as tmp:
-                    # 1) Live daemon fast path must be used without invoking one-shot stub
+                    # 1) Live daemon fast path sends max_height=640 by default and skips one-shot stub
                     out1 = Path(tmp) / "fast"
                     rc = screen.main(["--out", str(out1), "--backend", "auto", "--daemon-url", daemon_url, "--grid"])
                     self.assertEqual(rc, 0)
                     self.assertEqual(hits["snapshot"], 1)
+                    self.assertIn("max_height=640", hits["paths"][0])
                     self.assertTrue(Path(f"{out1}-small.jpg").is_file())
 
-                    # 2) Dry-run record_and_inspect selects capture_daemon transport
+                    # 1b) --full-res omits max_height
+                    out1b = Path(tmp) / "full"
+                    rc1b = screen.main(["--out", str(out1b), "--backend", "auto", "--daemon-url", daemon_url, "--full-res"])
+                    self.assertEqual(rc1b, 0)
+                    self.assertNotIn("max_height=", hits["paths"][1])
+
+                    # 2) Dry-run record_and_inspect selects capture_daemon transport and propagates --hd
                     rai_res = subprocess.run(
                         [
                             "bash", str(SCRIPTS / "record_and_inspect.sh"),
                             "--id", "d01", "--out-dir", tmp,
-                            "--capture-daemon", daemon_url, "--dry-run", "--", "tapn 0.5 0.5",
+                            "--capture-daemon", daemon_url, "--hd", "--dry-run", "--", "tapn 0.5 0.5",
                         ],
                         capture_output=True, text=True, check=True,
                     )
                     plan = json.loads(rai_res.stdout)
                     self.assertEqual(plan["record_transport"], "capture_daemon")
                     self.assertEqual(plan["capture_daemon"], daemon_url)
+                    self.assertTrue(plan["hd"])
+                    self.assertIn("--hd", plan["record_cmd"])
 
                     # 3) Dead daemon URL must transparently fall back to one-shot record_iphone stub
                     dead_port = _pick_free_port()

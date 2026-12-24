@@ -16,6 +16,9 @@ Options:
   --name <substr>        CoreMediaIO device name filter
   --device-id <id>       CoreMediaIO capture device uniqueID
   --idle-timeout <sec>   Auto-shutdown after N idle seconds (default: 1800; 0 disables)
+  --max-height <N>       Default MP4 encoded max height (default: 1280; 0 = native)
+  --bitrate <bps>        Default MP4 video bitrate (default: 1500000)
+  --hd                   Use native resolution + 3.5 Mbps preset
   --state-file <path>    Daemon state JSON path (default: ~/.cache/ios-device-qa/capture_daemon.json)
   --url <url>            Explicit daemon URL for status/stop
   --recorder-bin <path>  Path to compiled record_iphone binary
@@ -34,6 +37,9 @@ PORT="${CAPTURE_DAEMON_PORT:-4191}"
 DEVICE_NAME=""
 CAPTURE_ID="${CAPTURE_DEVICE_ID:-}"
 IDLE_TIMEOUT="1800"
+MAX_HEIGHT=""
+BITRATE=""
+HD_FLAG=0
 STATE_FILE="$CACHE_ROOT/capture_daemon.json"
 DAEMON_URL="${CAPTURE_DAEMON_URL:-}"
 RECORDER_BIN="${RECORD_IPHONE_BIN:-}"
@@ -44,6 +50,9 @@ while [[ $# -gt 0 ]]; do
     --name) DEVICE_NAME="${2:?missing value for --name}"; shift 2 ;;
     --device-id) CAPTURE_ID="${2:?missing value for --device-id}"; shift 2 ;;
     --idle-timeout) IDLE_TIMEOUT="${2:?missing value for --idle-timeout}"; shift 2 ;;
+    --max-height) MAX_HEIGHT="${2:?missing value for --max-height}"; shift 2 ;;
+    --bitrate) BITRATE="${2:?missing value for --bitrate}"; shift 2 ;;
+    --hd) HD_FLAG=1; shift ;;
     --state-file) STATE_FILE="${2:?missing value for --state-file}"; shift 2 ;;
     --url) DAEMON_URL="${2:?missing value for --url}"; shift 2 ;;
     --recorder-bin) RECORDER_BIN="${2:?missing value for --recorder-bin}"; shift 2 ;;
@@ -159,6 +168,9 @@ PY
     cmd=("$RECORDER_BIN" --daemon --port "$PORT" --idle-timeout "$IDLE_TIMEOUT" --state-file "$STATE_FILE")
     [[ -n "$DEVICE_NAME" ]] && cmd+=(--name "$DEVICE_NAME")
     [[ -n "$CAPTURE_ID" ]] && cmd+=(--device-id "$CAPTURE_ID")
+    [[ "$HD_FLAG" -eq 1 ]] && cmd+=(--hd)
+    [[ -n "$MAX_HEIGHT" ]] && cmd+=(--max-height "$MAX_HEIGHT")
+    [[ -n "$BITRATE" ]] && cmd+=(--bitrate "$BITRATE")
 
     nohup "${cmd[@]}" >"$LOG_FILE" 2>&1 < /dev/null &
     DAEMON_PID=$!

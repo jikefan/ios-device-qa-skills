@@ -13,9 +13,9 @@ description: >-
 user-invocable: true
 ---
 
-# High-Speed Real iOS & Android Device QA Engine (v1.2)
+# High-Speed Real iOS & Android Device QA Engine (v1.3)
 
-把**批量修 Bug**和**物理真机视频验收**压成 **4 分钟级**的闭环引擎。核心原则：**1 命令摸底、零 `xcodegen` 缓存复用、常驻热流 `<80ms` 快照 + `0ms` 冷启录屏、纯 USB 转发优先 + Wi-Fi 自动兜底、录屏+抽帧+性能分析单轮完成**。
+把**批量修 Bug**和**物理真机视频验收**压成 **4 分钟级**的闭环引擎。核心原则：**1 命令摸底、零 `xcodegen` 缓存复用、常驻热流 GPU 缩放快照 + 720p 轻体积 FastStart MP4、预编译硬件缩放抽帧 + 并行后处理、纯 USB 转发优先 + Wi-Fi 自动兜底**。
 
 ## ⚡ 4 命令极速速查（无需读脚本源码）
 
@@ -42,14 +42,15 @@ bash "$S/record_and_inspect.sh" --id case01 --title "Case 01" --seconds 35 --pos
 
 ## 常用参数速查
 
-- **`capture_daemon.sh`**：`<start|status|stop> [--port 4191] [--name substr] [--device-id id] [--idle-timeout 1800]`（暴露 `127.0.0.1:4191` 的 `/health`、`/snapshot`、`/record/start`、`/record/stop`、`/shutdown`）
+- **`capture_daemon.sh`**：`<start|status|stop> [--port 4191] [--max-height 1280] [--bitrate 1500000] [--hd] [--name substr] [--device-id id] [--idle-timeout 1800]`（暴露 `127.0.0.1:4191` 的 `/health`、`/snapshot?max_height=640`、`/record/start`、`/record/stop`、`/shutdown`）
 - **`driver_bridge.mjs`**：`node "$S/driver_bridge.mjs" --port 4189 --transport auto --state-file ./bridge.json --print-token-json`（**默认 `--transport auto`：优先走原生 macOS `/var/run/usbmuxd` 纯 USB 直连手机 `127.0.0.1:18766`，USB 不可用时自动无缝回退局域网 Wi-Fi 长轮询**；也可 `--usb-local-port <N>` 接外部 `iproxy` / `pymobiledevice3 usbmux forward`）
 - **`run_record.sh`**：`--run-id <id> --udid <udid> --xctestrun <path> --test-id <id> --out-dir <dir> --auto-restart --max-restarts 5`
 - **`act.sh`**：`[--platform ios|android] [--bridge <url>] [--wait] [--timeline <jsonl>] [--dry-run] <cmd...>`
   - 指令：`tap x y`｜`tapn nx ny`｜`press x y sec`｜`drag x1 y1 x2 y2 vel`｜`type text`｜`home`｜`openurl url`｜`info`｜`wait sec`｜`activate`｜`terminate`｜`shot name`｜`stop`
-- **`record_iphone`**：`--list`｜`--daemon [--port 4191]`｜`--snapshot out.png`｜`--output out.mp4 --seconds N [--name substr|--device-id id]`（**收到第 1 帧后才开始倒计时**；`record_and_inspect.sh` 里 iOS 采集设备 ID 请用 `--capture-id`，避免与 CoreDevice `DEVICE_ID` 混淆）
-- **`setup_driver.sh`**：默认注入 `DRIVER_USB_PORT=18766`；若同时传 `--bridge-url http://<LAN_IP>:4189`，会在 `.env.device` 拆分写入 `DRIVER_BRIDGE_LAN_URL`（手机 Wi-Fi 兜底）和 `DRIVER_BRIDGE_URL=http://127.0.0.1:4189`（Mac `act.sh` 用），并内置 `NSAllowsLocalNetworking=true`。
-- **`screen.py`**：`--out <prefix> [--platform ios|android] [--backend auto|daemon|record_iphone|dvt|adb] [--daemon-url <url>] [--grid] [--ref-width 390] [--ref-height 844]`
+- **`record_iphone`**：`--list`｜`--daemon [--port 4191]`｜`--snapshot out.png`｜`--output out.mp4 --seconds N [--max-height 1280] [--bitrate 1500000] [--hd] [--name substr|--device-id id]`（**默认 720p/1.5Mbps FastStart 轻体积秒传秒播，传 `--hd` 切原画**；收到第 1 帧后才开始倒计时）
+- **`setup_driver.sh`**：默认注入 `DRIVER_USB_PORT=18766` 并预编译缓存 `record_iphone` 与 `extract_frames`；若同时传 `--bridge-url http://<LAN_IP>:4189`，会在 `.env.device` 拆分写入 `DRIVER_BRIDGE_LAN_URL`（手机 Wi-Fi 兜底）和 `DRIVER_BRIDGE_URL=http://127.0.0.1:4189`（Mac `act.sh` 用）。
+- **`screen.py`**：`--out <prefix> [--platform ios|android] [--backend auto|daemon|record_iphone|dvt|adb] [--daemon-url <url>] [--full-res] [--grid] [--ref-width 390] [--ref-height 844]`（走热流时默认带 `?max_height=640` GPU 缩放）
+- **`record_and_inspect.sh`**：支持 `--max-height`、`--bitrate`、`--hd`；录完后**并行**运行 `build_montage.py` 与 `analyze_video.py`（均复用预编译 `extract_frames` 硬件缩放抽帧）。
 - **`build_montage.py`**：`<video> <out.jpg> --mode smart|fixed --step 0.25 --max-frames 12 --cols 4 [--timeline <jsonl>]`
 - **`analyze_video.py`**：`<video> [--timeline <jsonl>] [--out-json <file>]`
 - **`qa_proxy.mjs`**：`--upstream <https://...> --dist <dir> --port 4173`（回环混沌：`/__qa/throttle`、`/__qa/fault`、`/__qa/drop-ws`、`/__qa/reset`）

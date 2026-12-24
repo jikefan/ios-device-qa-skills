@@ -153,11 +153,15 @@ def capture_via_daemon(
     grid: bool,
     ref_width: int,
     ref_height: int,
+    full_res: bool = False,
 ) -> None:
-    """Fetch instant frame directly from the hot-stream capture daemon (<80ms)."""
+    """Fetch instant frame directly from the hot-stream capture daemon (GPU-scaled when not full_res)."""
     fmt = "png" if thumb_format.lower() == "png" else "jpg"
     q_norm = max(0.4, min(0.95, quality / 100.0))
     req_url = f"{daemon_url.rstrip('/')}/snapshot?format={fmt}&quality={q_norm:.2f}"
+    if not full_res:
+        max_h = max(thumb_size[1], 640)
+        req_url += f"&max_height={max_h}"
     t0 = time.monotonic()
     with urllib.request.urlopen(req_url, timeout=2.5) as resp:
         data = resp.read()
@@ -329,6 +333,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--platform", choices=("ios", "android"), default=os.environ.get("PLATFORM", "ios"))
     ap.add_argument("--backend", choices=("auto", "daemon", "record_iphone", "dvt", "adb"), default="auto")
     ap.add_argument("--daemon-url", default=None, help="Hot-stream capture daemon URL (env: CAPTURE_DAEMON_URL)")
+    ap.add_argument("--full-res", action="store_true", help="Request unscaled native resolution from capture daemon")
     ap.add_argument("--recorder-bin", default=None, help="Path to record_iphone binary (env: RECORD_IPHONE_BIN)")
     ap.add_argument("--device-name", default=None, help="Substring match for record_iphone --name")
     ap.add_argument("--udid", "--serial", dest="udid", default=None, help="Device UDID (iOS) or adb serial (Android)")
@@ -364,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         daemon_url = find_capture_daemon_url(args.daemon_url)
         if daemon_url:
             try:
-                capture_via_daemon(daemon_url=daemon_url, **common)
+                capture_via_daemon(daemon_url=daemon_url, full_res=args.full_res, **common)
                 return 0
             except Exception as exc:
                 if args.backend == "daemon":

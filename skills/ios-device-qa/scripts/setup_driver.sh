@@ -174,10 +174,14 @@ fi
 
 mkdir -p "$WORK_DIR" "$BIN_DIR"
 
-# Pre-compile/cache record_iphone once on macOS.
+# Pre-compile/cache record_iphone and extract_frames once on macOS.
+EXTRACTOR_BIN="$BIN_DIR/extract_frames"
 if command -v swiftc >/dev/null 2>&1; then
   if [[ ! -x "$RECORDER_BIN" || "$SCRIPT_DIR/record_iphone.swift" -nt "$RECORDER_BIN" ]]; then
-    swiftc -O "$SCRIPT_DIR/record_iphone.swift" -o "$RECORDER_BIN"
+    swiftc -O "$SCRIPT_DIR/record_iphone.swift" -o "$RECORDER_BIN.tmp" && mv -f "$RECORDER_BIN.tmp" "$RECORDER_BIN"
+  fi
+  if [[ ! -x "$EXTRACTOR_BIN" || "$SCRIPT_DIR/extract_frames.swift" -nt "$EXTRACTOR_BIN" ]]; then
+    swiftc -O "$SCRIPT_DIR/extract_frames.swift" -o "$EXTRACTOR_BIN.tmp" && mv -f "$EXTRACTOR_BIN.tmp" "$EXTRACTOR_BIN"
   fi
 fi
 

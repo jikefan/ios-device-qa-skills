@@ -58,7 +58,7 @@ Always run both tools before marking any item PASS:
 ## Phase 5: Automated Report, Writeback & Clean Teardown
 
 1. Run [pack_report.py](../scripts/pack_report.py) to aggregate all `*_result.json` files into a Markdown acceptance report with build/commit/device metadata and relative artifact links.
-2. Upload only **visually verified** `.mp4` clips and contact sheets to your tracker/PR; re-read live tracker row IDs right before writing to prevent misalignment.
+2. Upload only **visually verified** `.mp4` clips and contact sheets to your tracker/PR (prefer **3–4 concurrent uploads** when pushing a batch — compact 720p FastStart clips upload ~3–4× faster and play immediately online); re-read live tracker row IDs right before writing to prevent misalignment.
 3. **Teardown checklist**:
    - Send `act.sh "stop"` to finish the XCUITest session cleanly.
    - Reset [qa_proxy.mjs](../scripts/qa_proxy.mjs) (`/__qa/reset`) and stop background daemons.

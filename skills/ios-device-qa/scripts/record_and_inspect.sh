@@ -23,6 +23,9 @@ Options:
   --capture-daemon <url>  Hot-stream capture daemon URL (env: CAPTURE_DAEMON_URL; auto-detected if running)
   --device-id <serial>    Android adb serial (env: DEVICE_ID; NOT used for iOS CoreMediaIO)
   --recorder-bin <path>   Path to record_iphone (auto-checks ~/.cache/ios-device-qa/bin/record_iphone)
+  --max-height <N>        MP4 max encoded height (default: 1280; 0 = native)
+  --bitrate <bps>         MP4 video bitrate (default: 1500000)
+  --hd                    Use native resolution + 3.5 Mbps preset
   --montage-mode <m>      smart | fixed (default: smart)
   --step <sec>            Sampling step for montage (default: 0.25)
   --max-frames <N>        Max tiles on montage (default: 12)
@@ -44,6 +47,9 @@ CAPTURE_ID="${CAPTURE_DEVICE_ID:-}"
 CAPTURE_DAEMON="${CAPTURE_DAEMON_URL:-}"
 ANDROID_SERIAL="${DEVICE_ID:-}"
 RECORDER_BIN="${RECORD_IPHONE_BIN:-}"
+MAX_HEIGHT=""
+BITRATE=""
+HD_FLAG=0
 MONTAGE_MODE="smart"
 STEP_SEC="0.25"
 MAX_FRAMES=12
@@ -64,6 +70,9 @@ while [[ $# -gt 0 ]]; do
     --capture-daemon) CAPTURE_DAEMON="${2:?missing value for --capture-daemon}"; shift 2 ;;
     --device-id) ANDROID_SERIAL="${2:?missing value for --device-id}"; shift 2 ;;
     --recorder-bin) RECORDER_BIN="${2:?missing value for --recorder-bin}"; shift 2 ;;
+    --max-height) MAX_HEIGHT="${2:?missing value for --max-height}"; shift 2 ;;
+    --bitrate) BITRATE="${2:?missing value for --bitrate}"; shift 2 ;;
+    --hd) HD_FLAG=1; shift ;;
     --montage-mode) MONTAGE_MODE="${2:?missing value for --montage-mode}"; shift 2 ;;
     --step) STEP_SEC="${2:?missing value for --step}"; shift 2 ;;
     --max-frames) MAX_FRAMES="${2:?missing value for --max-frames}"; shift 2 ;;
@@ -125,13 +134,16 @@ else
   rec_cmd=("$RECORDER_BIN" --output "$VIDEO" --seconds "$SECONDS_MAX")
   [[ -n "$DEVICE_NAME" ]] && rec_cmd+=(--name "$DEVICE_NAME")
   [[ -n "$CAPTURE_ID" ]] && rec_cmd+=(--device-id "$CAPTURE_ID")
+  [[ "$HD_FLAG" -eq 1 ]] && rec_cmd+=(--hd)
+  [[ -n "$MAX_HEIGHT" ]] && rec_cmd+=(--max-height "$MAX_HEIGHT")
+  [[ -n "$BITRATE" ]] && rec_cmd+=(--bitrate "$BITRATE")
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  python3 - "$CASE_ID" "$PLATFORM" "$VIDEO" "$TIMELINE" "$MONTAGE" "$METRICS" "$REC_LOG" "$MONTAGE_MODE" "$STEP_SEC" "$RECORD_TRANSPORT" "$CAPTURE_DAEMON" "${rec_cmd[@]}" -- "$@" <<'PY'
+  python3 - "$CASE_ID" "$PLATFORM" "$VIDEO" "$TIMELINE" "$MONTAGE" "$METRICS" "$REC_LOG" "$MONTAGE_MODE" "$STEP_SEC" "$RECORD_TRANSPORT" "$CAPTURE_DAEMON" "$HD_FLAG" "${rec_cmd[@]}" -- "$@" <<'PY'
 import json, sys
 sep = sys.argv.index("--")
-rec_cmd = sys.argv[12:sep]
+rec_cmd = sys.argv[13:sep]
 cmds = sys.argv[sep+1:]
 print(json.dumps({
     "dry_run": True,
@@ -139,6 +151,7 @@ print(json.dumps({
     "platform": sys.argv[2],
     "record_transport": sys.argv[10],
     "capture_daemon": sys.argv[11] or None,
+    "hd": sys.argv[12] == "1",
     "record_cmd": rec_cmd,
     "video": sys.argv[3],
     "timeline": sys.argv[4],
@@ -176,12 +189,20 @@ PY
 
 # Try hot-stream capture daemon first for 0ms cold-start recording on iOS.
 if [[ "$PLATFORM" == "ios" && -n "$CAPTURE_DAEMON" ]]; then
-  daemon_start_json="$(python3 - "$CAPTURE_DAEMON" "$ABS_VIDEO" "$SECONDS_MAX" <<'PY' 2>/dev/null || true
+  daemon_start_json="$(python3 - "$CAPTURE_DAEMON" "$ABS_VIDEO" "$SECONDS_MAX" "$HD_FLAG" "$MAX_HEIGHT" "$BITRATE" <<'PY' 2>/dev/null || true
 import json, sys, urllib.request
 url, out_path, max_sec = sys.argv[1].rstrip("/"), sys.argv[2], float(sys.argv[3])
+hd_flag, max_h_raw, bitrate_raw = sys.argv[4] == "1", sys.argv[5].strip(), sys.argv[6].strip()
+payload = {"out": out_path, "seconds": max_sec}
+if hd_flag:
+    payload["hd"] = True
+if max_h_raw:
+    payload["max_height"] = int(max_h_raw)
+if bitrate_raw:
+    payload["bitrate"] = int(bitrate_raw)
 req = urllib.request.Request(
     f"{url}/record/start",
-    data=json.dumps({"out": out_path, "seconds": max_sec}).encode("utf-8"),
+    data=json.dumps(payload).encode("utf-8"),
     method="POST",
     headers={"Content-Type": "application/json"},
 )
@@ -270,8 +291,19 @@ if [[ -s "$TIMELINE" ]]; then
   ana_args+=(--timeline "$TIMELINE" --video-start-epoch-ms "$VIDEO_START_MS")
 fi
 
-python3 "$SCRIPT_DIR/build_montage.py" "${mont_args[@]}" >/dev/null
-python3 "$SCRIPT_DIR/analyze_video.py" "${ana_args[@]}" >/dev/null
+python3 "$SCRIPT_DIR/build_montage.py" "${mont_args[@]}" >/dev/null &
+MONT_PID=$!
+python3 "$SCRIPT_DIR/analyze_video.py" "${ana_args[@]}" >/dev/null &
+ANA_PID=$!
+
+MONT_RC=0
+ANA_RC=0
+wait "$MONT_PID" || MONT_RC=$?
+wait "$ANA_PID" || ANA_RC=$?
+if [[ "$MONT_RC" -ne 0 || "$ANA_RC" -ne 0 ]]; then
+  echo "Error: post-processing failed (montage_rc=$MONT_RC analyze_rc=$ANA_RC)" >&2
+  exit 1
+fi
 
 python3 - "$CASE_ID" "$VIDEO" "$MONTAGE" "$METRICS" "$TIMELINE" "$REC_LOG" "$RECORD_TRANSPORT" <<'PY'
 import json, sys

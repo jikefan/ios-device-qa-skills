@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,48 +14,28 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageStat
 
-SWIFT_SAMPLER = r"""
-import AVFoundation
-import CoreGraphics
-import ImageIO
-import UniformTypeIdentifiers
+EXTRACT_SCRIPT = Path(__file__).resolve().parent / "extract_frames.swift"
 
-let args = CommandLine.arguments
-let videoPath = args[1]
-let outDir = args[2]
-let fps = max(1.0, Double(args[3]) ?? 10.0)
-let maxFrames = Int(args[4]) ?? 400
 
-let url = URL(fileURLWithPath: videoPath)
-let asset = AVURLAsset(url: url)
-let gen = AVAssetImageGenerator(asset: asset)
-gen.appliesPreferredTrackTransform = true
-gen.requestedTimeToleranceBefore = .zero
-gen.requestedTimeToleranceAfter = .zero
-
-let duration = CMTimeGetSeconds(asset.duration)
-let step = 1.0 / fps
-let fm = FileManager.default
-try? fm.createDirectory(atPath: outDir, withIntermediateDirectories: true)
-
-var t = 0.0
-var count = 0
-while t < duration && count < maxFrames {
-    let cm = CMTime(seconds: t, preferredTimescale: 600)
-    var actual = CMTime.zero
-    if let img = try? gen.copyCGImage(at: cm, actualTime: &actual) {
-        let ms = Int((CMTimeGetSeconds(actual) * 1000.0).rounded())
-        let outURL = URL(fileURLWithPath: String(format: "%@/%08d.png", outDir, ms))
-        if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
-            CGImageDestinationAddImage(dest, img, nil)
-            CGImageDestinationFinalize(dest)
-            count += 1
-        }
-    }
-    t += step
-}
-print(String(format: "SAMPLED count=%d duration=%.3f", count, duration))
-"""
+def _resolve_extractor_cmd() -> list[str]:
+    """Return pre-compiled extract_frames command (compiles once to cache dir on macOS)."""
+    cache_root = Path(os.environ.get("IOS_QA_CACHE_DIR", Path.home() / ".cache/ios-device-qa"))
+    bin_path = cache_root / "bin" / "extract_frames"
+    if EXTRACT_SCRIPT.is_file() and shutil.which("swiftc"):
+        need_build = (not bin_path.is_file()) or (not os.access(bin_path, os.X_OK)) or (
+            EXTRACT_SCRIPT.stat().st_mtime > bin_path.stat().st_mtime
+        )
+        if need_build:
+            try:
+                bin_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_bin = bin_path.with_name(f"extract_frames.{os.getpid()}.tmp")
+                subprocess.run(["swiftc", "-O", str(EXTRACT_SCRIPT), "-o", str(tmp_bin)], check=True, capture_output=True)
+                os.replace(tmp_bin, bin_path)
+            except Exception:
+                pass
+    if bin_path.is_file() and os.access(bin_path, os.X_OK):
+        return [str(bin_path)]
+    return ["swift", str(EXTRACT_SCRIPT)]
 
 
 def _pair_mae(a: Image.Image, b: Image.Image) -> float:
@@ -207,15 +189,15 @@ def analyze_frame_series(
 
 
 def _sample_video_avfoundation(video: Path, frames_dir: Path, sample_fps: float, max_frames: int) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        swift_file = Path(tmp) / "sample.swift"
-        swift_file.write_text(SWIFT_SAMPLER, encoding="utf-8")
-        subprocess.run(
-            ["swift", str(swift_file), str(video), str(frames_dir), str(sample_fps), str(max_frames)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+    cmd = _resolve_extractor_cmd() + [
+        "sample",
+        str(video),
+        str(frames_dir),
+        str(sample_fps),
+        str(max_frames),
+        "192",
+    ]
+    subprocess.run(cmd, capture_output=True, text=True, check=True)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -38,13 +38,17 @@ done
 BIN_DIR="$CACHE_ROOT/bin"
 DRIVER_DIR="$CACHE_ROOT/driver"
 RECORDER_BIN="$BIN_DIR/record_iphone"
+EXTRACTOR_BIN="$BIN_DIR/extract_frames"
 ENV_FILE="$DRIVER_DIR/.env.device"
 OS_NAME="$(uname -s)"
 
 if [[ "$OS_NAME" == "Darwin" && "$NO_COMPILE" -eq 0 && -x "$(command -v swiftc || true)" ]]; then
   mkdir -p "$BIN_DIR"
   if [[ ! -x "$RECORDER_BIN" || "$SCRIPT_DIR/record_iphone.swift" -nt "$RECORDER_BIN" ]]; then
-    swiftc -O "$SCRIPT_DIR/record_iphone.swift" -o "$RECORDER_BIN" >/dev/null 2>&1 || true
+    swiftc -O "$SCRIPT_DIR/record_iphone.swift" -o "$RECORDER_BIN.tmp" >/dev/null 2>&1 && mv -f "$RECORDER_BIN.tmp" "$RECORDER_BIN" || rm -f "$RECORDER_BIN.tmp"
+  fi
+  if [[ ! -x "$EXTRACTOR_BIN" || "$SCRIPT_DIR/extract_frames.swift" -nt "$EXTRACTOR_BIN" ]]; then
+    swiftc -O "$SCRIPT_DIR/extract_frames.swift" -o "$EXTRACTOR_BIN.tmp" >/dev/null 2>&1 && mv -f "$EXTRACTOR_BIN.tmp" "$EXTRACTOR_BIN" || rm -f "$EXTRACTOR_BIN.tmp"
   fi
 fi
 
@@ -54,11 +58,11 @@ if [[ "$BUILD_MISSING" -eq 1 && -n "$TARGET_BUNDLE" && "$OS_NAME" == "Darwin" ]]
   fi
 fi
 
-python3 - "$OS_NAME" "$CACHE_ROOT" "$RECORDER_BIN" "$ENV_FILE" "$TARGET_BUNDLE" <<'PY'
+python3 - "$OS_NAME" "$CACHE_ROOT" "$RECORDER_BIN" "$EXTRACTOR_BIN" "$ENV_FILE" "$TARGET_BUNDLE" <<'PY'
 import json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
-os_name, cache_root, recorder_bin, env_file, target_bundle = sys.argv[1:6]
+os_name, cache_root, recorder_bin, extractor_bin, env_file, target_bundle = sys.argv[1:7]
 
 def has_cmd(name):
     return shutil.which(name) is not None
@@ -155,6 +159,7 @@ report = {
         "paired_devices": devices,
         "capture_devices": capture_devices,
         "recorder_bin": recorder_bin if Path(recorder_bin).is_file() else None,
+        "extractor_bin": extractor_bin if Path(extractor_bin).is_file() else None,
         "capture_daemon": capture_daemon_info,
         "env_file": env_file if driver_ready else None,
         "driver_cached": driver_ready,
