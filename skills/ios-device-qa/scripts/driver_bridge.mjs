@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 /**
- * Low-latency HTTP long-poll control bridge for InteractiveDeviceDriverTests.
- * Eliminates repeated `xcrun devicectl device copy` calls competing with USB capture.
+ * Low-latency dual-transport control bridge for InteractiveDeviceDriverTests.
+ *
+ * Transport priority (when --transport auto, the default):
+ * 1. Direct USB forwarding via native macOS usbmuxd (or --usb-local-port for iproxy / pymobiledevice3).
+ * 2. Automatic fallback to Wi-Fi HTTP long-poll when USB forwarding is unavailable.
+ *
  * Zero external dependencies (Node.js >= 18).
  *
  * Security:
  * - /cmd and /status are restricted to loopback clients (127.0.0.1 / ::1).
- * - /poll and /ack require a shared token, never logged to stdout/stderr.
+ * - /poll, /ack, and USB device endpoints require a shared token, never logged to stdout/stderr.
  */
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -14,6 +18,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DEFAULT_USBMUX_SOCKET, requestOverUsb } from './usbmux.mjs'
 
 function isLoopback(addr = '') {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'
@@ -55,11 +60,22 @@ function sendJson(res, status, obj) {
   res.end(body)
 }
 
-export function createBridgeServer({ token = crypto.randomBytes(16).toString('hex') } = {}) {
+export function createBridgeServer({
+  token = crypto.randomBytes(16).toString('hex'),
+  transport = 'auto',
+  udid = '',
+  usbDevicePort = 18766,
+  usbLocalPort = 0,
+  usbmuxSocket = DEFAULT_USBMUX_SOCKET,
+} = {}) {
+  const mode = ['auto', 'usb', 'wifi'].includes(transport) ? transport : 'auto'
   const queue = []
   const ackWaiters = new Map()
   const pollWaiters = []
   let lastPollMs = 0
+  let lastUsbOkMs = 0
+  let lastUsbProbeMs = 0
+  let lastUsbProbeOk = false
   let lastAck = null
 
   function checkToken(reqUrl, req) {
@@ -76,6 +92,34 @@ export function createBridgeServer({ token = crypto.randomBytes(16).toString('he
     }
   }
 
+  async function probeUsbHealth(force = false) {
+    if (mode === 'wifi') return false
+    const now = Date.now()
+    if (!force && now - lastUsbProbeMs < 800) {
+      return lastUsbProbeOk
+    }
+    lastUsbProbeMs = now
+    try {
+      const resp = await requestOverUsb({
+        udid,
+        devicePort: usbDevicePort,
+        localPort: usbLocalPort,
+        method: 'GET',
+        path: '/health',
+        headers: { 'X-Bridge-Token': token },
+        socketPath: usbmuxSocket,
+        timeoutMs: 400,
+      })
+      const ok = resp.status === 200 && Boolean(resp.json && resp.json.ok !== false)
+      lastUsbProbeOk = ok
+      if (ok) lastUsbOkMs = now
+      return ok
+    } catch {
+      lastUsbProbeOk = false
+      return false
+    }
+  }
+
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
     const pathname = reqUrl.pathname
@@ -85,13 +129,29 @@ export function createBridgeServer({ token = crypto.randomBytes(16).toString('he
         sendJson(res, 403, { ok: false, error: 'loopback_only' })
         return
       }
+      const usbConnected = await probeUsbHealth()
       const ageMs = lastPollMs ? Date.now() - lastPollMs : null
+      const wifiConnected = ageMs !== null && ageMs < 8000
+      const activeTransport = usbConnected ? 'usb' : (wifiConnected ? 'wifi' : 'none')
       sendJson(res, 200, {
         ok: true,
-        connected: ageMs !== null && ageMs < 8000,
+        connected: usbConnected || wifiConnected,
+        transport: activeTransport,
         lastPollAgeMs: ageMs,
         pendingCount: queue.length,
         lastAck,
+        usb: {
+          mode,
+          connected: usbConnected,
+          devicePort: usbDevicePort,
+          localPort: usbLocalPort,
+          udid: udid || null,
+          lastOkAgeMs: lastUsbOkMs ? Date.now() - lastUsbOkMs : null,
+        },
+        wifi: {
+          connected: wifiConnected,
+          lastPollAgeMs: ageMs,
+        },
       })
       return
     }
@@ -111,11 +171,61 @@ export function createBridgeServer({ token = crypto.randomBytes(16).toString('he
       const wait = reqUrl.searchParams.get('wait') === '1'
       const timeoutMs = Math.max(500, Math.min(120000, Number(reqUrl.searchParams.get('timeoutMs') || 15000)))
 
+      // 1) Try direct USB forwarding first (unless explicitly restricted to wifi)
+      if (mode !== 'wifi') {
+        try {
+          const resp = await requestOverUsb({
+            udid,
+            devicePort: usbDevicePort,
+            localPort: usbLocalPort,
+            method: 'POST',
+            path: '/cmd',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Bridge-Token': token,
+            },
+            body: JSON.stringify({ nonce, commands }),
+            socketPath: usbmuxSocket,
+            timeoutMs,
+          })
+          if (resp.status === 200 && resp.json) {
+            lastUsbOkMs = Date.now()
+            lastUsbProbeMs = lastUsbOkMs
+            lastUsbProbeOk = true
+            lastAck = resp.json
+            sendJson(res, 200, { ok: true, nonce, transport: 'usb', ack: resp.json })
+            return
+          }
+          if (mode === 'usb') {
+            sendJson(res, 502, {
+              ok: false,
+              nonce,
+              error: 'usb_unavailable',
+              detail: `USB endpoint returned HTTP ${resp.status}`,
+            })
+            return
+          }
+        } catch (err) {
+          lastUsbProbeOk = false
+          lastUsbProbeMs = Date.now()
+          if (mode === 'usb') {
+            sendJson(res, 502, {
+              ok: false,
+              nonce,
+              error: 'usb_unavailable',
+              detail: err && err.message ? err.message : String(err),
+            })
+            return
+          }
+        }
+      }
+
+      // 2) Fallback (or explicit wifi mode): HTTP long-poll over LAN Wi-Fi
       queue.push({ nonce, commands })
       flushPollWaiter()
 
       if (!wait) {
-        sendJson(res, 200, { ok: true, nonce, queued: true })
+        sendJson(res, 200, { ok: true, nonce, transport: 'wifi', queued: true })
         return
       }
 
@@ -128,7 +238,7 @@ export function createBridgeServer({ token = crypto.randomBytes(16).toString('he
 
       ackWaiters.set(nonce, (ackObj) => {
         clearTimeout(timer)
-        sendJson(res, 200, { ok: true, nonce, ack: ackObj })
+        sendJson(res, 200, { ok: true, nonce, transport: 'wifi', ack: ackObj })
       })
       req.on('close', () => {
         if (ackWaiters.has(nonce)) {
@@ -197,6 +307,11 @@ function parseCliArgs(argv) {
     host: '0.0.0.0',
     port: 4189,
     token: process.env.DRIVER_BRIDGE_TOKEN || '',
+    transport: process.env.DRIVER_TRANSPORT || 'auto',
+    udid: process.env.UDID || '',
+    usbDevicePort: Number(process.env.DRIVER_USB_PORT || 18766),
+    usbLocalPort: Number(process.env.DRIVER_USB_LOCAL_PORT || 0),
+    usbmuxSocket: process.env.USBMUXD_SOCKET || DEFAULT_USBMUX_SOCKET,
     stateFile: '',
     printTokenJson: false,
   }
@@ -205,10 +320,15 @@ function parseCliArgs(argv) {
     if (a === '--host') opts.host = argv[++i] || '0.0.0.0'
     else if (a === '--port') opts.port = Number(argv[++i] || 4189)
     else if (a === '--token') opts.token = argv[++i] || ''
+    else if (a === '--transport') opts.transport = argv[++i] || 'auto'
+    else if (a === '--udid') opts.udid = argv[++i] || ''
+    else if (a === '--usb-device-port') opts.usbDevicePort = Number(argv[++i] || 18766)
+    else if (a === '--usb-local-port') opts.usbLocalPort = Number(argv[++i] || 0)
+    else if (a === '--usbmux-socket') opts.usbmuxSocket = argv[++i] || DEFAULT_USBMUX_SOCKET
     else if (a === '--state-file') opts.stateFile = argv[++i] || ''
     else if (a === '--print-token-json') opts.printTokenJson = true
     else if (a === '--help' || a === '-h') {
-      console.log('Usage: driver_bridge.mjs [--host 0.0.0.0] [--port 4189] [--state-file path] [--print-token-json]')
+      console.log('Usage: driver_bridge.mjs [--host 0.0.0.0] [--port 4189] [--transport auto|usb|wifi] [--udid id] [--usb-device-port 18766] [--usb-local-port 0] [--usbmux-socket path] [--state-file path] [--print-token-json]')
       process.exit(0)
     }
   }
@@ -217,7 +337,14 @@ function parseCliArgs(argv) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const opts = parseCliArgs(process.argv.slice(2))
-  const { server, token } = createBridgeServer(opts.token ? { token: opts.token } : {})
+  const { server, token } = createBridgeServer({
+    ...(opts.token ? { token: opts.token } : {}),
+    transport: opts.transport,
+    udid: opts.udid,
+    usbDevicePort: opts.usbDevicePort,
+    usbLocalPort: opts.usbLocalPort,
+    usbmuxSocket: opts.usbmuxSocket,
+  })
   server.listen(opts.port, opts.host, () => {
     const addr = server.address()
     const port = typeof addr === 'object' && addr ? addr.port : opts.port
@@ -226,6 +353,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       url: `http://127.0.0.1:${port}`,
       lanUrl: `http://${lanIp}:${port}`,
       port,
+      transport: opts.transport,
+      usbDevicePort: opts.usbDevicePort,
+      usbLocalPort: opts.usbLocalPort,
     }
     if (opts.stateFile) {
       fs.mkdirSync(path.dirname(opts.stateFile), { recursive: true })
@@ -234,7 +364,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (opts.printTokenJson) {
       console.log(JSON.stringify({ ...info, token }))
     } else {
-      console.log(`Driver bridge ready: local=${info.url} lan=${info.lanUrl}`)
+      console.log(`Driver bridge ready: local=${info.url} lan=${info.lanUrl} transport=${opts.transport} usbPort=${opts.usbDevicePort}`)
     }
   })
 }

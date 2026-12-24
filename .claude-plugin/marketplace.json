@@ -8,8 +8,8 @@
   "plugins": [
     {
       "name": "ios-device-qa",
-      "version": "1.1.1",
-      "description": "High-speed real iOS & Android device QA engine with zero-xcodegen persistent XCUITest remote, low-latency HTTP long-poll bridge, instant USB --snapshot + --grid probing, single-turn record_and_inspect pipeline, smart keyframes, video metrics, LAN chaos proxy, YAML scenarios, and Markdown reports. 面向 AI Agent 的极速双端真机批量验收引擎。",
+      "version": "1.2.0",
+      "description": "High-speed real iOS & Android device QA engine with zero-xcodegen persistent XCUITest remote, USB-first usbmuxd bridge with automatic Wi-Fi fallback, hot-stream CoreMediaIO capture daemon (<80ms snapshots, 0ms record start), single-turn record_and_inspect pipeline, smart keyframes, video metrics, LAN chaos proxy, YAML scenarios, and Markdown reports. 面向 AI Agent 的极速双端真机批量验收引擎。",
       "source": "./"
     }
   ]

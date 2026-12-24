@@ -113,6 +113,27 @@ if os_name == "Darwin" and has_cmd("xcrun"):
             pass
 
 driver_ready = Path(env_file).is_file()
+usbmuxd_available = Path("/var/run/usbmuxd").exists()
+iproxy_available = has_cmd("iproxy")
+pymobiledevice3_available = has_py("pymobiledevice3")
+capture_daemon_info = {"running": False, "url": None, "pid": None}
+daemon_state_path = Path(cache_root) / "capture_daemon.json"
+if daemon_state_path.is_file():
+    try:
+        ds = json.loads(daemon_state_path.read_text(encoding="utf-8"))
+        durl = str(ds.get("url") or "").strip().rstrip("/")
+        dpid = ds.get("pid")
+        alive = False
+        if isinstance(dpid, int) and dpid > 0:
+            try:
+                os.kill(dpid, 0)
+                alive = True
+            except OSError:
+                alive = False
+        capture_daemon_info = {"running": alive, "url": durl or None, "pid": dpid if alive else None}
+    except Exception:
+        pass
+
 report = {
     "os": os_name,
     "cache_dir": cache_root,
@@ -120,7 +141,10 @@ report = {
         "python3": True,
         "pyyaml": has_py("yaml"),
         "pillow": has_py("PIL"),
-        "pymobiledevice3": has_py("pymobiledevice3"),
+        "pymobiledevice3": pymobiledevice3_available,
+        "iproxy": iproxy_available,
+        "usbmuxd": usbmuxd_available,
+        "usb_forwarding_ready": usbmuxd_available or iproxy_available or pymobiledevice3_available,
         "node": has_cmd("node"),
         "swiftc": has_cmd("swiftc"),
         "xcrun": has_cmd("xcrun"),
@@ -131,6 +155,7 @@ report = {
         "paired_devices": devices,
         "capture_devices": capture_devices,
         "recorder_bin": recorder_bin if Path(recorder_bin).is_file() else None,
+        "capture_daemon": capture_daemon_info,
         "env_file": env_file if driver_ready else None,
         "driver_cached": driver_ready,
     },

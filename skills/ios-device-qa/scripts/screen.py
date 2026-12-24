@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import io
+import json
 import os
 import shutil
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -116,6 +118,63 @@ def find_recorder_binary(explicit: str | None = None) -> str | None:
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
             return str(Path(cand))
     return None
+
+
+def find_capture_daemon_url(explicit: str | None = None) -> str | None:
+    """Locate a running capture daemon URL from explicit arg, env, or cache state file."""
+    for raw in (explicit, os.environ.get("CAPTURE_DAEMON_URL")):
+        if raw and raw.strip():
+            return raw.strip().rstrip("/")
+    state_file = Path(os.environ.get("IOS_QA_CACHE_DIR", Path.home() / ".cache/ios-device-qa")) / "capture_daemon.json"
+    if not state_file.is_file():
+        return None
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        url = str(data.get("url") or "").strip().rstrip("/")
+        pid = data.get("pid")
+        if not url:
+            return None
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return None
+        return url
+    except Exception:
+        return None
+
+
+def capture_via_daemon(
+    out_prefix: str,
+    daemon_url: str,
+    thumb_size: tuple[int, int],
+    thumb_format: str,
+    quality: int,
+    grid: bool,
+    ref_width: int,
+    ref_height: int,
+) -> None:
+    """Fetch instant frame directly from the hot-stream capture daemon (<80ms)."""
+    fmt = "png" if thumb_format.lower() == "png" else "jpg"
+    q_norm = max(0.4, min(0.95, quality / 100.0))
+    req_url = f"{daemon_url.rstrip('/')}/snapshot?format={fmt}&quality={q_norm:.2f}"
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req_url, timeout=2.5) as resp:
+        data = resp.read()
+    elapsed = time.monotonic() - t0
+    if not data:
+        raise RuntimeError("capture daemon returned empty snapshot")
+    _write_captures(
+        out_prefix,
+        [(elapsed, data)],
+        0.0,
+        thumb_size,
+        thumb_format,
+        quality,
+        grid,
+        ref_width,
+        ref_height,
+    )
 
 
 def _write_captures(
@@ -268,7 +327,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", required=True, help="Output file prefix (e.g. ./probes/home)")
     ap.add_argument("--platform", choices=("ios", "android"), default=os.environ.get("PLATFORM", "ios"))
-    ap.add_argument("--backend", choices=("auto", "record_iphone", "dvt", "adb"), default="auto")
+    ap.add_argument("--backend", choices=("auto", "daemon", "record_iphone", "dvt", "adb"), default="auto")
+    ap.add_argument("--daemon-url", default=None, help="Hot-stream capture daemon URL (env: CAPTURE_DAEMON_URL)")
     ap.add_argument("--recorder-bin", default=None, help="Path to record_iphone binary (env: RECORD_IPHONE_BIN)")
     ap.add_argument("--device-name", default=None, help="Substring match for record_iphone --name")
     ap.add_argument("--udid", "--serial", dest="udid", default=None, help="Device UDID (iOS) or adb serial (Android)")
@@ -299,6 +359,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.platform == "android" or args.backend == "adb":
         capture_android(serial=args.udid, seconds=args.seconds, max_shots=max(1, args.max_shots), **common)
         return 0
+
+    if args.seconds <= 0 and args.backend in ("auto", "daemon"):
+        daemon_url = find_capture_daemon_url(args.daemon_url)
+        if daemon_url:
+            try:
+                capture_via_daemon(daemon_url=daemon_url, **common)
+                return 0
+            except Exception as exc:
+                if args.backend == "daemon":
+                    raise SystemExit(f"Error: capture daemon snapshot failed ({daemon_url}): {exc}") from exc
+        elif args.backend == "daemon":
+            raise SystemExit("Error: capture daemon not running; start it with capture_daemon.sh start or pass --daemon-url.")
 
     if args.seconds <= 0 and args.backend in ("auto", "record_iphone"):
         rec_bin = find_recorder_binary(args.recorder_bin)

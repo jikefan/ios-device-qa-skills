@@ -18,8 +18,9 @@ Options:
   --team-id <id>         Apple Development Team ID (auto-detected from local codesign identities)
   --bundle-prefix <pfx>  Prefix for driver host/test bundles (default: dev.iosqa.driver)
   --work-dir <dir>       Cache/build directory (default: ~/.cache/ios-device-qa/driver)
-  --bridge-url <url>     Optional driver_bridge.mjs URL baked into .xctestrun
+  --bridge-url <url>     Optional driver_bridge.mjs LAN URL baked into .xctestrun (Wi-Fi fallback)
   --bridge-token <tok>   Optional driver_bridge.mjs token baked into .xctestrun
+  --usb-port <N>         On-device loopback HTTP port for direct USB forwarding (default: 18766; 0 disables)
   --force                Force rebuild even if cached driver fingerprint matches
   --dry-run              Print planned setup steps without running Xcode
   -h, --help             Show this help message
@@ -37,6 +38,7 @@ BUNDLE_PREFIX="dev.iosqa.driver"
 WORK_DIR="$CACHE_ROOT/driver"
 BRIDGE_URL=""
 BRIDGE_TOKEN=""
+USB_PORT="${DRIVER_USB_PORT:-18766}"
 FORCE_BUILD=0
 DRY_RUN=0
 
@@ -50,6 +52,7 @@ while [[ $# -gt 0 ]]; do
     --work-dir) WORK_DIR="${2:?missing value for --work-dir}"; shift 2 ;;
     --bridge-url) BRIDGE_URL="${2:?missing value for --bridge-url}"; shift 2 ;;
     --bridge-token) BRIDGE_TOKEN="${2:?missing value for --bridge-token}"; shift 2 ;;
+    --usb-port) USB_PORT="${2:?missing value for --usb-port}"; shift 2 ;;
     --force) FORCE_BUILD=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -223,6 +226,7 @@ patch_args=(
   --input "$raw_xctestrun"
   --output "$patched_xctestrun"
   --env "TARGET_BUNDLE_ID=$TARGET_BUNDLE"
+  --env "DRIVER_USB_PORT=$USB_PORT"
 )
 [[ -n "$BRIDGE_URL" ]] && patch_args+=(--env "DRIVER_BRIDGE_URL=$BRIDGE_URL")
 [[ -n "$BRIDGE_TOKEN" ]] && patch_args+=(--env "DRIVER_BRIDGE_TOKEN=$BRIDGE_TOKEN")
@@ -237,6 +241,8 @@ export TARGET_BUNDLE_ID="$TARGET_BUNDLE"
 export XCTESTRUN="$patched_xctestrun"
 export TEST_ID="DeviceQADriverUITests/InteractiveDeviceDriverTests/testInteractive"
 export RECORD_IPHONE_BIN="$RECORDER_BIN"
+export DRIVER_USB_PORT="$USB_PORT"
+export CAPTURE_DAEMON_PORT="4191"
 EOF
 if [[ -n "$BRIDGE_URL" ]]; then
   bridge_port="$(python3 - "$BRIDGE_URL" <<'PY'

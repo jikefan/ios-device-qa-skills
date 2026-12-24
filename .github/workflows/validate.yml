@@ -25,4 +25,5 @@ jobs:
       - run: bash -n skills/ios-device-qa/scripts/*.sh
       - run: node --check skills/ios-device-qa/scripts/qa_proxy.mjs
       - run: node --check skills/ios-device-qa/scripts/driver_bridge.mjs
+      - run: node --check skills/ios-device-qa/scripts/usbmux.mjs
       - run: python -m unittest discover -s tests -v

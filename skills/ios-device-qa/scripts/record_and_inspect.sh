@@ -20,6 +20,7 @@ Options:
   --post-wait <sec>       Seconds to keep recording after last action (default: 1.5)
   --device-name <substr>  iOS CoreMediaIO device name filter
   --capture-id <id>       iOS CoreMediaIO capture device uniqueID (env: CAPTURE_DEVICE_ID)
+  --capture-daemon <url>  Hot-stream capture daemon URL (env: CAPTURE_DAEMON_URL; auto-detected if running)
   --device-id <serial>    Android adb serial (env: DEVICE_ID; NOT used for iOS CoreMediaIO)
   --recorder-bin <path>   Path to record_iphone (auto-checks ~/.cache/ios-device-qa/bin/record_iphone)
   --montage-mode <m>      smart | fixed (default: smart)
@@ -40,6 +41,7 @@ SECONDS_MAX=45
 POST_WAIT="1.5"
 DEVICE_NAME=""
 CAPTURE_ID="${CAPTURE_DEVICE_ID:-}"
+CAPTURE_DAEMON="${CAPTURE_DAEMON_URL:-}"
 ANDROID_SERIAL="${DEVICE_ID:-}"
 RECORDER_BIN="${RECORD_IPHONE_BIN:-}"
 MONTAGE_MODE="smart"
@@ -59,6 +61,7 @@ while [[ $# -gt 0 ]]; do
     --post-wait) POST_WAIT="${2:?missing value for --post-wait}"; shift 2 ;;
     --device-name) DEVICE_NAME="${2:?missing value for --device-name}"; shift 2 ;;
     --capture-id) CAPTURE_ID="${2:?missing value for --capture-id}"; shift 2 ;;
+    --capture-daemon) CAPTURE_DAEMON="${2:?missing value for --capture-daemon}"; shift 2 ;;
     --device-id) ANDROID_SERIAL="${2:?missing value for --device-id}"; shift 2 ;;
     --recorder-bin) RECORDER_BIN="${2:?missing value for --recorder-bin}"; shift 2 ;;
     --montage-mode) MONTAGE_MODE="${2:?missing value for --montage-mode}"; shift 2 ;;
@@ -91,25 +94,51 @@ if [[ -z "$RECORDER_BIN" ]]; then
   fi
 fi
 
+if [[ "$PLATFORM" == "ios" && -z "$CAPTURE_DAEMON" && -z "$DEVICE_NAME" && -z "$CAPTURE_ID" ]]; then
+  if [[ -f "$CACHE_ROOT/capture_daemon.json" ]]; then
+    CAPTURE_DAEMON="$(python3 - "$CACHE_ROOT/capture_daemon.json" <<'PY'
+import json, os, sys
+from pathlib import Path
+try:
+    d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    url = str(d.get("url") or "").strip().rstrip("/")
+    pid = d.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        os.kill(pid, 0)
+    print(url)
+except Exception:
+    pass
+PY
+)"
+  fi
+fi
+
+RECORD_TRANSPORT="oneshot"
 if [[ "$PLATFORM" == "android" ]]; then
   rec_cmd=(bash "$SCRIPT_DIR/record_android.sh" --output "$VIDEO" --seconds "$SECONDS_MAX")
   [[ -n "$ANDROID_SERIAL" ]] && rec_cmd+=(--device "$ANDROID_SERIAL")
+  RECORD_TRANSPORT="adb"
 else
+  if [[ -n "$CAPTURE_DAEMON" ]]; then
+    RECORD_TRANSPORT="capture_daemon"
+  fi
   rec_cmd=("$RECORDER_BIN" --output "$VIDEO" --seconds "$SECONDS_MAX")
   [[ -n "$DEVICE_NAME" ]] && rec_cmd+=(--name "$DEVICE_NAME")
   [[ -n "$CAPTURE_ID" ]] && rec_cmd+=(--device-id "$CAPTURE_ID")
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  python3 - "$CASE_ID" "$PLATFORM" "$VIDEO" "$TIMELINE" "$MONTAGE" "$METRICS" "$REC_LOG" "$MONTAGE_MODE" "$STEP_SEC" "${rec_cmd[@]}" -- "$@" <<'PY'
+  python3 - "$CASE_ID" "$PLATFORM" "$VIDEO" "$TIMELINE" "$MONTAGE" "$METRICS" "$REC_LOG" "$MONTAGE_MODE" "$STEP_SEC" "$RECORD_TRANSPORT" "$CAPTURE_DAEMON" "${rec_cmd[@]}" -- "$@" <<'PY'
 import json, sys
 sep = sys.argv.index("--")
-rec_cmd = sys.argv[10:sep]
+rec_cmd = sys.argv[12:sep]
 cmds = sys.argv[sep+1:]
 print(json.dumps({
     "dry_run": True,
     "id": sys.argv[1],
     "platform": sys.argv[2],
+    "record_transport": sys.argv[10],
+    "capture_daemon": sys.argv[11] or None,
     "record_cmd": rec_cmd,
     "video": sys.argv[3],
     "timeline": sys.argv[4],
@@ -127,35 +156,81 @@ fi
 mkdir -p "$OUT_DIR/videos" "$OUT_DIR/timelines" "$OUT_DIR/montages" "$OUT_DIR/metrics" "$OUT_DIR/logs"
 rm -f "$TIMELINE" "$REC_LOG"
 
+ABS_VIDEO="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$VIDEO")"
 VIDEO_START_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-"${rec_cmd[@]}" >"$REC_LOG" 2>&1 &
-REC_PID=$!
+USING_DAEMON=0
+DAEMON_STOPPED=0
+REC_PID=""
 
-# Wait for the recorder's first frame before dispatching gestures (up to 7s on iOS).
-if [[ "$PLATFORM" == "ios" ]]; then
-  started=0
-  for _ in $(seq 1 35); do
-    if grep -q "Recording started" "$REC_LOG" 2>/dev/null; then
-      VIDEO_START_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-      started=1
-      break
+stop_daemon_if_active() {
+  if [[ "$USING_DAEMON" -eq 1 && "$DAEMON_STOPPED" -eq 0 ]]; then
+    DAEMON_STOPPED=1
+    python3 - "$CAPTURE_DAEMON" >"$REC_LOG" 2>&1 <<'PY' || true
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1].rstrip("/") + "/record/stop", data=b"{}", method="POST")
+with urllib.request.urlopen(req, timeout=15.0) as resp:
+    print(resp.read().decode("utf-8"))
+PY
+  fi
+}
+
+# Try hot-stream capture daemon first for 0ms cold-start recording on iOS.
+if [[ "$PLATFORM" == "ios" && -n "$CAPTURE_DAEMON" ]]; then
+  daemon_start_json="$(python3 - "$CAPTURE_DAEMON" "$ABS_VIDEO" "$SECONDS_MAX" <<'PY' 2>/dev/null || true
+import json, sys, urllib.request
+url, out_path, max_sec = sys.argv[1].rstrip("/"), sys.argv[2], float(sys.argv[3])
+req = urllib.request.Request(
+    f"{url}/record/start",
+    data=json.dumps({"out": out_path, "seconds": max_sec}).encode("utf-8"),
+    method="POST",
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=3.0) as resp:
+    print(resp.read().decode("utf-8"))
+PY
+)"
+  if [[ -n "$daemon_start_json" ]]; then
+    daemon_ok="$(python3 -c 'import json, sys; d=json.loads(sys.argv[1]); print("1" if d.get("ok") else "0")' "$daemon_start_json" 2>/dev/null || echo "0")"
+    if [[ "$daemon_ok" == "1" ]]; then
+      USING_DAEMON=1
+      RECORD_TRANSPORT="capture_daemon"
+      VIDEO_START_MS="$(python3 -c 'import json, sys; d=json.loads(sys.argv[1]); print(int(d.get("start_epoch_ms") or 0))' "$daemon_start_json")"
+      trap stop_daemon_if_active EXIT
     fi
-    if ! kill -0 "$REC_PID" 2>/dev/null; then
-      echo "Error: recorder exited before first frame:" >&2
+  fi
+fi
+
+if [[ "$USING_DAEMON" -eq 0 ]]; then
+  RECORD_TRANSPORT=$([[ "$PLATFORM" == "android" ]] && echo "adb" || echo "oneshot")
+  "${rec_cmd[@]}" >"$REC_LOG" 2>&1 &
+  REC_PID=$!
+
+  # Wait for the recorder's first frame before dispatching gestures (up to 7s on iOS).
+  if [[ "$PLATFORM" == "ios" ]]; then
+    started=0
+    for _ in $(seq 1 35); do
+      if grep -q "Recording started" "$REC_LOG" 2>/dev/null; then
+        VIDEO_START_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+        started=1
+        break
+      fi
+      if ! kill -0 "$REC_PID" 2>/dev/null; then
+        echo "Error: recorder exited before first frame:" >&2
+        tail -n 20 "$REC_LOG" >&2 || true
+        exit 1
+      fi
+      sleep 0.2
+    done
+    if [[ "$started" -eq 0 ]]; then
+      echo "Error: timed out waiting for 'Recording started' in $REC_LOG" >&2
       tail -n 20 "$REC_LOG" >&2 || true
+      kill -INT "$REC_PID" 2>/dev/null || true
+      wait "$REC_PID" || true
       exit 1
     fi
-    sleep 0.2
-  done
-  if [[ "$started" -eq 0 ]]; then
-    echo "Error: timed out waiting for 'Recording started' in $REC_LOG" >&2
-    tail -n 20 "$REC_LOG" >&2 || true
-    kill -INT "$REC_PID" 2>/dev/null || true
-    wait "$REC_PID" || true
-    exit 1
+  else
+    sleep 1.0
   fi
-else
-  sleep 1.0
 fi
 
 if [[ $# -gt 0 ]]; then
@@ -165,10 +240,15 @@ if [[ $# -gt 0 ]]; then
 fi
 
 sleep "$POST_WAIT"
-if kill -0 "$REC_PID" 2>/dev/null; then
-  kill -INT "$REC_PID" 2>/dev/null || true
+if [[ "$USING_DAEMON" -eq 1 ]]; then
+  stop_daemon_if_active
+  trap - EXIT
+else
+  if kill -0 "$REC_PID" 2>/dev/null; then
+    kill -INT "$REC_PID" 2>/dev/null || true
+  fi
+  wait "$REC_PID" || true
 fi
-wait "$REC_PID" || true
 
 if [[ ! -s "$VIDEO" ]]; then
   echo "Error: recording failed or empty video at $VIDEO" >&2
@@ -193,13 +273,14 @@ fi
 python3 "$SCRIPT_DIR/build_montage.py" "${mont_args[@]}" >/dev/null
 python3 "$SCRIPT_DIR/analyze_video.py" "${ana_args[@]}" >/dev/null
 
-python3 - "$CASE_ID" "$VIDEO" "$MONTAGE" "$METRICS" "$TIMELINE" "$REC_LOG" <<'PY'
+python3 - "$CASE_ID" "$VIDEO" "$MONTAGE" "$METRICS" "$TIMELINE" "$REC_LOG" "$RECORD_TRANSPORT" <<'PY'
 import json, sys
 from pathlib import Path
-cid, video, montage, metrics_p, timeline, rec_log = sys.argv[1:7]
+cid, video, montage, metrics_p, timeline, rec_log, rec_transport = sys.argv[1:8]
 metrics = json.loads(Path(metrics_p).read_text(encoding="utf-8")) if Path(metrics_p).is_file() else None
 print(json.dumps({
     "id": cid,
+    "record_transport": rec_transport,
     "video": video,
     "montage": montage,
     "metrics_json": metrics_p,

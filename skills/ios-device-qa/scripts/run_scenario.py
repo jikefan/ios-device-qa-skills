@@ -120,6 +120,37 @@ def _evaluate_assertions(metrics: dict, ana_cfg: dict) -> tuple[bool, list[str]]
     return (not failures), failures
 
 
+def _find_capture_daemon_url(rec_cfg: dict) -> str | None:
+    import os
+
+    raw = rec_cfg.get("daemon_url") or os.environ.get("CAPTURE_DAEMON_URL")
+    if raw and str(raw).strip():
+        return str(raw).strip().rstrip("/")
+    state_file = Path(os.environ.get("IOS_QA_CACHE_DIR", Path.home() / ".cache/ios-device-qa")) / "capture_daemon.json"
+    if not state_file.is_file():
+        return None
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        url = str(data.get("url") or "").strip().rstrip("/")
+        pid = data.get("pid")
+        if isinstance(pid, int) and pid > 0:
+            os.kill(pid, 0)
+        return url or None
+    except Exception:
+        return None
+
+
+def _daemon_post(daemon_url: str, endpoint: str, payload: dict, timeout: float = 15.0) -> dict:
+    req = urllib.request.Request(
+        f"{daemon_url.rstrip('/')}{endpoint}",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def execute_scenario(plan: dict, out_dir: Path) -> dict:
     for sub in ("videos", "timelines", "montages", "metrics", "probes", "results"):
         (out_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -128,29 +159,47 @@ def execute_scenario(plan: dict, out_dir: Path) -> dict:
     video_start_epoch_ms = int(time.time() * 1000)
     rec_cfg = plan["record"]
     rec_proc: subprocess.Popen | None = None
+    daemon_url: str | None = None
 
     if rec_cfg.get("enabled", True):
         mode = rec_cfg.get("mode", "adb" if plan["platform"] == "android" else "usb")
-        seconds = str(rec_cfg.get("seconds", 60))
+        seconds = float(rec_cfg.get("seconds", 60))
         if mode == "adb":
-            rec_cmd = ["bash", str(SCRIPTS_DIR / "record_android.sh"), "--output", plan["video"], "--seconds", seconds]
+            rec_cmd = ["bash", str(SCRIPTS_DIR / "record_android.sh"), "--output", plan["video"], "--seconds", str(int(seconds))]
             if rec_cfg.get("device_id"):
                 rec_cmd.extend(["--device", str(rec_cfg["device_id"])])
             rec_proc = subprocess.Popen(rec_cmd)
+            video_start_epoch_ms = int(time.time() * 1000)
+            time.sleep(1.0)
         elif mode == "usb":
             import os
-            cache_bin = Path(os.environ.get("IOS_QA_CACHE_DIR", Path.home() / ".cache/ios-device-qa")) / "bin/record_iphone"
-            recorder_bin = rec_cfg.get("recorder_bin") or os.environ.get("RECORD_IPHONE_BIN") or (
-                str(cache_bin) if cache_bin.is_file() else "./record_iphone"
-            )
-            rec_cmd = [str(recorder_bin), "--output", plan["video"], "--seconds", seconds]
-            if rec_cfg.get("device_name"):
-                rec_cmd.extend(["--name", str(rec_cfg["device_name"])])
-            if rec_cfg.get("device_id"):
-                rec_cmd.extend(["--device-id", str(rec_cfg["device_id"])])
-            rec_proc = subprocess.Popen(rec_cmd)
-        video_start_epoch_ms = int(time.time() * 1000)
-        time.sleep(1.0)
+            cand_daemon = _find_capture_daemon_url(rec_cfg)
+            if cand_daemon and not rec_cfg.get("device_name") and not rec_cfg.get("device_id"):
+                try:
+                    resp = _daemon_post(
+                        cand_daemon,
+                        "/record/start",
+                        {"out": str(Path(plan["video"]).resolve()), "seconds": seconds},
+                        timeout=3.0,
+                    )
+                    if resp.get("ok"):
+                        daemon_url = cand_daemon
+                        video_start_epoch_ms = int(resp.get("start_epoch_ms") or (time.time() * 1000))
+                except Exception:
+                    daemon_url = None
+            if daemon_url is None:
+                cache_bin = Path(os.environ.get("IOS_QA_CACHE_DIR", Path.home() / ".cache/ios-device-qa")) / "bin/record_iphone"
+                recorder_bin = rec_cfg.get("recorder_bin") or os.environ.get("RECORD_IPHONE_BIN") or (
+                    str(cache_bin) if cache_bin.is_file() else "./record_iphone"
+                )
+                rec_cmd = [str(recorder_bin), "--output", plan["video"], "--seconds", str(int(seconds))]
+                if rec_cfg.get("device_name"):
+                    rec_cmd.extend(["--name", str(rec_cfg["device_name"])])
+                if rec_cfg.get("device_id"):
+                    rec_cmd.extend(["--device-id", str(rec_cfg["device_id"])])
+                rec_proc = subprocess.Popen(rec_cmd)
+                video_start_epoch_ms = int(time.time() * 1000)
+                time.sleep(1.0)
 
     error_msg = ""
     try:
@@ -165,6 +214,11 @@ def execute_scenario(plan: dict, out_dir: Path) -> dict:
     except Exception as exc:
         error_msg = str(exc)
     finally:
+        if daemon_url is not None:
+            try:
+                _daemon_post(daemon_url, "/record/stop", {}, timeout=15.0)
+            except Exception:
+                pass
         if rec_proc is not None and rec_proc.poll() is None:
             rec_proc.send_signal(signal.SIGINT)
             try:

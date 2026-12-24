@@ -1,6 +1,6 @@
-# Interactive Device Driver Setup Guide (iOS & Android, v1.1)
+# Interactive Device Driver Setup Guide (iOS & Android, v1.2)
 
-This guide covers zero-`xcodegen` driver bootstrapping, the low-latency HTTP long-poll bridge (`driver_bridge.mjs`), `record_iphone --snapshot`, and Android `adb` parity.
+This guide covers zero-`xcodegen` driver bootstrapping, the hot-stream CoreMediaIO capture daemon (`capture_daemon.sh`), USB-first `usbmuxd` control forwarding with automatic Wi-Fi fallback (`driver_bridge.mjs`), and Android `adb` parity.
 
 ## 1. Zero-`xcodegen` iOS Setup & Persistent Cache (`setup_driver.sh`)
 
@@ -17,16 +17,22 @@ source ~/.cache/ios-device-qa/driver/.env.device
 
 Use `--force` to rebuild explicitly, or `--dry-run` to preview without calling Xcode.
 
-## 2. Dual-Transport Control Channel (`driver_bridge.mjs` vs File Poll)
+## 2. Tri-Transport Control Channel (USB-First `usbmuxd` → Wi-Fi Long-Poll → File Poll)
 
-When recording USB 60fps video concurrently, frequent `xcrun devicectl device copy` calls can compete for CoreDevice transport and trigger `Mercury.error` disconnects. Start the zero-dependency HTTP bridge once:
+When recording USB 60fps video concurrently, frequent `xcrun devicectl device copy` calls can compete for CoreDevice transport and trigger `Mercury.error` disconnects. `driver_bridge.mjs` now defaults to **`--transport auto`**:
+
+1. **Direct USB forwarding (preferred)**: Zero-dependency `usbmux.mjs` talks directly to `/var/run/usbmuxd` on macOS (or `127.0.0.1:<port>` if `--usb-local-port` is set for `iproxy` / `pymobiledevice3 usbmux forward`), reaching the driver's on-device loopback HTTP server (`127.0.0.1:18766`). Works even on isolated corporate/guest Wi-Fi with zero packet loss.
+2. **Wi-Fi HTTP long-poll (automatic fallback)**: If USB forwarding is unavailable, `POST /cmd` seamlessly queues into the existing Wi-Fi long-poll channel.
+3. **File-poll fallback**: When `DRIVER_BRIDGE_URL` is omitted and USB is unused, `Documents/device_qa_cmd` remains supported.
+
+Start the bridge once:
 
 ```bash
 node skills/ios-device-qa/scripts/driver_bridge.mjs \
-  --port 4189 --state-file ~/.cache/ios-device-qa/bridge.json --print-token-json
+  --port 4189 --transport auto --state-file ~/.cache/ios-device-qa/bridge.json --print-token-json
 ```
 
-Pass `--bridge-url http://<LAN_IP>:4189 --bridge-token <tok>` to `setup_driver.sh`. It bakes the LAN URL into `patched.xctestrun` for the iPhone (supported via `NSAllowsLocalNetworking` in both embedded `Info.plist` files) and splits `.env.device` into `DRIVER_BRIDGE_LAN_URL` (phone) and `DRIVER_BRIDGE_URL=http://127.0.0.1:4189` (Mac `act.sh`). `act.sh` also auto-normalizes non-loopback `--bridge` hosts to `127.0.0.1` unless `--bridge-remote` is passed.
+Pass `--bridge-url http://<LAN_IP>:4189 --bridge-token <tok>` to `setup_driver.sh` (it always bakes `DRIVER_USB_PORT=18766` as well, configurable via `--usb-port`). It splits `.env.device` into `DRIVER_BRIDGE_LAN_URL` (phone Wi-Fi fallback) and `DRIVER_BRIDGE_URL=http://127.0.0.1:4189` (Mac `act.sh` use), supported by `NSAllowsLocalNetworking` in both embedded `Info.plist` files. Check active transport anytime via `GET http://127.0.0.1:4189/status` (`"transport": "usb" | "wifi" | "none"`).
 
 Start the persistent runner with auto-restart enabled:
 
@@ -55,13 +61,15 @@ When `DRIVER_BRIDGE_URL` is omitted, the runner seamlessly falls back to `Docume
 | `shot` | `<name>` | Attach screenshot (`keepAlways`, iOS) |
 | `stop` | — | Exit loop cleanly & finalize `.xcresult` |
 
-## 4. Instant Probe (`--snapshot --grid`) & Single-Turn Pipeline
+## 4. Hot-Stream Capture Daemon (`capture_daemon.sh`) & Single-Turn Pipeline
 
-- **Probe**: `screen.py --out ./probes/p1 --grid` automatically prefers `record_iphone --snapshot` (~0.8s, zero `pymobiledevice3` venv needed), falling back to DVT if unavailable.
-- **Record + montage + analyze in one call**:
+- **Start once per session**: `bash skills/ios-device-qa/scripts/capture_daemon.sh start` keeps CoreMediaIO warm in memory on `127.0.0.1:4191` (`/health`, `/snapshot`, `/record/start`, `/record/stop`, `/shutdown`; auto-exits after 30 min idle).
+- **Sub-80ms Probe**: `screen.py --out ./probes/p1 --grid` automatically hits the running daemon first (<80ms, no USB cold start), falling back to one-shot `record_iphone --snapshot` (~0.8s) and then DVT.
+- **0ms cold-start recording**: `record_and_inspect.sh` and `run_scenario.py` automatically use `/record/start` + `/record/stop` when the daemon is live, falling back seamlessly to one-shot `record_iphone`:
   ```bash
   bash skills/ios-device-qa/scripts/record_and_inspect.sh \
     --id case01 --title "Case 01" --seconds 35 --post-wait 1.5 --out-dir ./qa-out \
     -- "tapn 0.50 0.50" "wait 0.35" "dragn 0.96 0.78 0.96 0.22 1800"
   ```
-- **First-frame countdown fix**: `record_iphone` now waits for the first captured video frame before starting the `--seconds` countdown, preventing 0-frame failures on short captures.
+- **Shutdown cleanly**: `bash skills/ios-device-qa/scripts/capture_daemon.sh stop`.
+- **First-frame guarantee**: Daemon recordings immediately seed `t=0.0` from the cached hot frame; one-shot `record_iphone` waits for the first captured video frame before starting the `--seconds` countdown.

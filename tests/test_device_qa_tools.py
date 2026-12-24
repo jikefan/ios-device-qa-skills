@@ -4,7 +4,9 @@ import io
 import json
 import os
 import plistlib
+import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -389,6 +391,296 @@ class DeviceQaToolsTests(unittest.TestCase):
             report_path = out_dir / "REPORT.md"
             self.assertEqual(pack_report.main(["--results-dir", str(results_dir), "--out", str(report_path)]), 0)
             self.assertIn("QA-101", report_path.read_text(encoding="utf-8"))
+
+    def test_capture_daemon_fast_path_and_fallback(self):
+        solid = Image.new("RGB", (390, 844), (30, 140, 220))
+        img_buf = io.BytesIO()
+        solid.save(img_buf, format="JPEG", quality=85)
+        img_bytes = img_buf.getvalue()
+        hits = {"snapshot": 0}
+
+        class DaemonHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith("/health"):
+                    body = json.dumps({"ok": True, "ready": True, "recording": False}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/snapshot"):
+                    hits["snapshot"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(img_bytes)))
+                    self.end_headers()
+                    self.wfile.write(img_bytes)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        with socketserver.TCPServer(("127.0.0.1", 0), DaemonHandler) as daemon:
+            d_port = daemon.server_address[1]
+            daemon_url = f"http://127.0.0.1:{d_port}"
+            threading.Thread(target=daemon.serve_forever, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    # 1) Live daemon fast path must be used without invoking one-shot stub
+                    out1 = Path(tmp) / "fast"
+                    rc = screen.main(["--out", str(out1), "--backend", "auto", "--daemon-url", daemon_url, "--grid"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(hits["snapshot"], 1)
+                    self.assertTrue(Path(f"{out1}-small.jpg").is_file())
+
+                    # 2) Dry-run record_and_inspect selects capture_daemon transport
+                    rai_res = subprocess.run(
+                        [
+                            "bash", str(SCRIPTS / "record_and_inspect.sh"),
+                            "--id", "d01", "--out-dir", tmp,
+                            "--capture-daemon", daemon_url, "--dry-run", "--", "tapn 0.5 0.5",
+                        ],
+                        capture_output=True, text=True, check=True,
+                    )
+                    plan = json.loads(rai_res.stdout)
+                    self.assertEqual(plan["record_transport"], "capture_daemon")
+                    self.assertEqual(plan["capture_daemon"], daemon_url)
+
+                    # 3) Dead daemon URL must transparently fall back to one-shot record_iphone stub
+                    dead_port = _pick_free_port()
+                    src_png = Path(tmp) / "src.png"
+                    solid.save(src_png, format="PNG")
+                    stub = Path(tmp) / "stub_rec.py"
+                    stub.write_text(
+                        f"#!/usr/bin/env python3\nimport shutil, sys\nidx = sys.argv.index('--snapshot')\nshutil.copy('{src_png.as_posix()}', sys.argv[idx+1])\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(stub, 0o755)
+                    out2 = Path(tmp) / "fallback"
+                    rc2 = screen.main([
+                        "--out", str(out2), "--backend", "auto",
+                        "--daemon-url", f"http://127.0.0.1:{dead_port}",
+                        "--recorder-bin", str(stub), "--grid",
+                    ])
+                    self.assertEqual(rc2, 0)
+                    self.assertTrue(Path(f"{out2}-small.jpg").is_file())
+            finally:
+                daemon.shutdown()
+
+    def test_driver_bridge_usb_first_then_wifi_fallback(self):
+        if not hasattr(socket, "AF_UNIX"):
+            self.skipTest("AF_UNIX not available on this platform")
+
+        secret = "usb-wifi-secret-token-xyz789"
+        usb_state = {"alive": True, "cmds": []}
+
+        class MockDeviceHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get("X-Bridge-Token") != secret:
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path == "/health":
+                    body = json.dumps({"ok": True, "transport": "usb"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                if self.headers.get("X-Bridge-Token") != secret:
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                usb_state["cmds"].append(payload["commands"])
+                ack = {
+                    "nonce": payload["nonce"],
+                    "status": "ok",
+                    "via": "usb",
+                    "commands": payload["commands"],
+                }
+                body = json.dumps(ack).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        def _send_mux(conn, xml_str, tag):
+            data = xml_str.encode("utf-8")
+            conn.sendall(struct.pack("<IIII", 16 + len(data), 1, 8, tag) + data)
+
+        def _recv_mux(conn):
+            hdr = b""
+            while len(hdr) < 16:
+                chunk = conn.recv(16 - len(hdr))
+                if not chunk:
+                    return None, None
+                hdr += chunk
+            total_len, _ver, _mtype, tag = struct.unpack("<IIII", hdr)
+            body = b""
+            while len(body) < total_len - 16:
+                chunk = conn.recv(total_len - 16 - len(body))
+                if not chunk:
+                    return None, None
+                body += chunk
+            return tag, body.decode("utf-8")
+
+        def _relay(a, b):
+            try:
+                while True:
+                    data = a.recv(4096)
+                    if not data:
+                        break
+                    b.sendall(data)
+            except Exception:
+                pass
+            finally:
+                for s in (a, b):
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+
+        with socketserver.TCPServer(("127.0.0.1", 0), MockDeviceHandler) as mock_dev, tempfile.TemporaryDirectory() as tmp:
+            dev_port = mock_dev.server_address[1]
+            threading.Thread(target=mock_dev.serve_forever, daemon=True).start()
+            mux_path = str(Path(tmp) / "usbmuxd.sock")
+            mux_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            mux_srv.bind(mux_path)
+            mux_srv.listen(8)
+            stop_mux = threading.Event()
+
+            def _serve_mux():
+                mux_srv.settimeout(0.2)
+                while not stop_mux.is_set():
+                    try:
+                        conn, _ = mux_srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+                    def _handle(c):
+                        tag, xml = _recv_mux(c)
+                        if not xml:
+                            c.close()
+                            return
+                        if "ListDevices" in xml:
+                            resp = (
+                                '<?xml version="1.0" encoding="UTF-8"?>'
+                                '<plist version="1.0"><dict><key>DeviceList</key><array><dict>'
+                                '<key>DeviceID</key><integer>7</integer><key>MessageType</key><string>Attached</string>'
+                                '<key>Properties</key><dict><key>ConnectionType</key><string>USB</string>'
+                                '<key>DeviceID</key><integer>7</integer>'
+                                '<key>SerialNumber</key><string>SIM-UDID-001</string>'
+                                '</dict></dict></array></dict></plist>'
+                            )
+                            _send_mux(c, resp, tag)
+                            c.close()
+                        elif "Connect" in xml:
+                            if not usb_state["alive"]:
+                                resp = '<plist version="1.0"><dict><key>MessageType</key><string>Result</string><key>Number</key><integer>3</integer></dict></plist>'
+                                _send_mux(c, resp, tag)
+                                c.close()
+                                return
+                            upstream = socket.create_connection(("127.0.0.1", dev_port), timeout=2.0)
+                            resp = '<plist version="1.0"><dict><key>MessageType</key><string>Result</string><key>Number</key><integer>0</integer></dict></plist>'
+                            _send_mux(c, resp, tag)
+                            threading.Thread(target=_relay, args=(c, upstream), daemon=True).start()
+                            threading.Thread(target=_relay, args=(upstream, c), daemon=True).start()
+                        else:
+                            c.close()
+
+                    threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+            threading.Thread(target=_serve_mux, daemon=True).start()
+            bridge_port = _pick_free_port()
+            proc = subprocess.Popen(
+                [
+                    "node", str(SCRIPTS / "driver_bridge.mjs"),
+                    "--host", "127.0.0.1", "--port", str(bridge_port),
+                    "--transport", "auto", "--udid", "SIM-UDID-001",
+                    "--usb-device-port", str(dev_port),
+                    "--usbmux-socket", mux_path,
+                    "--token", secret,
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                base = f"http://127.0.0.1:{bridge_port}"
+                for _ in range(40):
+                    try:
+                        with urllib.request.urlopen(f"{base}/status", timeout=1) as resp:
+                            if resp.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+
+                # 1) USB healthy -> /status reports usb & /cmd executes over USB
+                st = json.loads(urllib.request.urlopen(f"{base}/status", timeout=2).read().decode("utf-8"))
+                self.assertTrue(st["connected"])
+                self.assertEqual(st["transport"], "usb")
+                self.assertTrue(st["usb"]["connected"])
+
+                res_usb = subprocess.run(
+                    ["bash", str(SCRIPTS / "act.sh"), "--bridge", base, "--wait", "tapn 0.5 0.5"],
+                    capture_output=True, text=True, check=True,
+                )
+                ack_usb = json.loads(res_usb.stdout)
+                self.assertEqual(ack_usb["status"], "ok")
+                self.assertEqual(ack_usb["via"], "usb")
+
+                # 2) Simulate USB unavailable -> auto fallback to Wi-Fi long-poll
+                usb_state["alive"] = False
+
+                def fake_wifi_runner():
+                    poll_url = f"{base}/poll?token={secret}&timeoutMs=4000"
+                    batch = json.loads(urllib.request.urlopen(poll_url, timeout=5).read().decode("utf-8"))
+                    ack_body = json.dumps({
+                        "nonce": batch["nonce"],
+                        "status": "ok",
+                        "via": "wifi",
+                        "commands": batch["commands"],
+                    }).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{base}/ack?token={secret}",
+                        data=ack_body, method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    urllib.request.urlopen(req, timeout=5).read()
+
+                t = threading.Thread(target=fake_wifi_runner, daemon=True)
+                t.start()
+                time.sleep(0.1)
+
+                res_wifi = subprocess.run(
+                    ["bash", str(SCRIPTS / "act.sh"), "--bridge", base, "--wait", "tapn 0.2 0.8"],
+                    capture_output=True, text=True, check=True,
+                )
+                ack_wifi = json.loads(res_wifi.stdout)
+                self.assertEqual(ack_wifi["status"], "ok")
+                self.assertEqual(ack_wifi["via"], "wifi")
+                t.join(timeout=3)
+            finally:
+                stop_mux.set()
+                mux_srv.close()
+                proc.terminate()
+                out, err = proc.communicate(timeout=5)
+                mock_dev.shutdown()
+                self.assertNotIn(secret, out)
+                self.assertNotIn(secret, err)
 
 
 if __name__ == "__main__":
